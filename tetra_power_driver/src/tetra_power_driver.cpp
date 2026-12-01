@@ -324,6 +324,10 @@ public:
         	"power_version_read_cmd", 
 			std::bind(&TETRAPowerDriver::Power_Version_Read_Command, this, std::placeholders::_1, std::placeholders::_2));
 		legacy_services_.push_back(create_service<interfaces::srv::PowerVersionRead>("Power_version_read_cmd", std::bind(&TETRAPowerDriver::Power_Version_Read_Command, this, std::placeholders::_1, std::placeholders::_2)));
+		// 옵션 보드(리프트·컨베이어) 버전. 전원 보드가 VR 응답 뒤에 이어 보낸다. 응답 형식은 전원 보드 버전과 같다
+		option_version_read_srv = create_service<interfaces::srv::PowerVersionRead>(
+			"option_version_read_cmd",
+			std::bind(&TETRAPowerDriver::Option_Version_Read_Command, this, std::placeholders::_1, std::placeholders::_2));
 
 		conveyor_auto_movement_srv = create_service<interfaces::srv::ConveyorAutoMovement>(
         	"conveyor_auto_move_cmd", 
@@ -682,6 +686,25 @@ public:
 		return true;
 	}
 
+	bool Option_Version_Read_Command(const std::shared_ptr<interfaces::srv::PowerVersionRead::Request> request, const std::shared_ptr<interfaces::srv::PowerVersionRead::Response> response)
+	{
+		(void)request;
+		int digits[8] = {0};
+		// 옵션 보드가 없으면 command_result 가 false 다 (전원 보드를 못 읽은 것과 같이 다룬다. 웹 관제는 줄을 보이지 않는다)
+		const int iResult = dssp_rs232_power_module_option_version_read(digits);
+
+		response->d0_board_type = digits[0];
+		response->d1_year2 = digits[1];
+		response->d2_year1 = digits[2];
+		response->d3_month2 = digits[3];
+		response->d4_month1 = digits[4];
+		response->d5_day2 = digits[5];
+		response->d6_day1 = digits[6];
+		response->d7_ver = digits[7];
+		response->command_result = (iResult == 0);
+		return true;
+	}
+
 	bool Conveyor_Auto_Movement_Command(const std::shared_ptr<interfaces::srv::ConveyorAutoMovement::Request> request, const std::shared_ptr<interfaces::srv::ConveyorAutoMovement::Response> response)
 	{
 		const int ret = dssp_rs232_power_module_conveyor_movement(request->start);
@@ -818,6 +841,7 @@ private:
 	rclcpp::Service<interfaces::srv::PowerDataRead>::SharedPtr power_data_read_srv;
 	rclcpp::Service<interfaces::srv::PowerAdcRead>::SharedPtr power_adc_read_srv;
 	rclcpp::Service<interfaces::srv::PowerVersionRead>::SharedPtr power_version_read_srv;
+	rclcpp::Service<interfaces::srv::PowerVersionRead>::SharedPtr option_version_read_srv;
 	rclcpp::Service<interfaces::srv::ConveyorAutoMovement>::SharedPtr conveyor_auto_movement_srv;
 	rclcpp::Service<interfaces::srv::ConveyorManualMovement>::SharedPtr conveyor_manual_movement_srv;
 	rclcpp::Service<interfaces::srv::ConveyorParameterRead>::SharedPtr conveyor_parameter_read_srv;

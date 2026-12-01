@@ -520,23 +520,18 @@ int  power_adc_read(int fd, int *iADB_0, int *iADB_1, int *iADB_2, int *iADB_3,
 
 /* 버전 응답은 길이 필드 없이 STX + ASCII 8글자(보드 종류, 연도 2, 월 2, 일 2, 버전) + ETX + LRC 로 온다 (예: "22512300").
  * 예전에는 get_response2 가 앞 두 글자를 길이로 해석해 "512300" 만 남았다. 각 글자를 숫자 한 자리씩 돌려준다. */
-int  power_version_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5, int *idata_6, int *idata_7) 
+/* VR 응답 한 프레임: STX + ASCII 8글자(보드 종류, 연도 2, 월 2, 일 2, 버전) + ETX + LRC */
+static int read_version_frame(int fd, int digits[POWER_VERSION_DIGITS])
 {
-	unsigned char packet_buf[32] = {STX, 'V','R', ETX};
+	unsigned char packet_buf[32] = {0};
 	unsigned char received = 0;
 	unsigned char lrc = 0;
 	int length = 0;
-	int *digits[8] = {idata_0, idata_1, idata_2, idata_3, idata_4, idata_5, idata_6, idata_7};
-
-	if(fd < 0) return -1;
-	packet_buf[4] = make_lrc(&packet_buf[1], 3);
-	if(send_packet(fd, packet_buf, 5) <= 0) return -2;
 
 	do {
 		if(read(fd, &received, 1) <= 0) return -3;
 	} while(received != STX);
 
-	memset(packet_buf, 0, sizeof(packet_buf));
 	while(length < (int)sizeof(packet_buf) - 1) {
 		if(read(fd, &packet_buf[length], 1) <= 0) return -3;
 		if(packet_buf[length] == ETX) break;
@@ -544,10 +539,43 @@ int  power_version_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *i
 	}
 	if(read(fd, &lrc, 1) <= 0) return -3;
 	if(lrc != make_lrc(packet_buf, length + 1)) return -4;
-	if(length != 8) return -5;
+	if(length != POWER_VERSION_DIGITS) return -5;
 
-	for(int i = 0; i < 8; i++) {
-		*digits[i] = packet_buf[i] - '0';
+	for(int i = 0; i < POWER_VERSION_DIGITS; i++) {
+		digits[i] = packet_buf[i] - '0';
+	}
+	return 0;
+}
+
+int power_version_read_all(int fd, int main_digits[POWER_VERSION_DIGITS], int option_digits[POWER_VERSION_DIGITS], int *option_present)
+{
+	unsigned char packet_buf[5] = {STX, 'V','R', ETX};
+	int ret;
+
+	*option_present = 0;
+	if(fd < 0) return -1;
+	packet_buf[4] = make_lrc(&packet_buf[1], 3);
+	if(send_packet(fd, packet_buf, 5) <= 0) return -2;
+
+	ret = read_version_frame(fd, main_digits);
+	if(ret != 0) return ret;
+	// 옵션 보드(리프트·컨베이어)가 달려 있으면 전원 보드가 같은 응답 뒤에 옵션 보드 프레임을 하나 더 보낸다 (실기 2026-12-01 H: "42609190" 다음 "52605280").
+	// 없으면 읽기 시간 초과(0.2초)로 끝난다. 시작할 때 한 번만 읽으므로 기다려도 된다
+	*option_present = (read_version_frame(fd, option_digits) == 0);
+	return 0;
+}
+
+int  power_version_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5, int *idata_6, int *idata_7)
+{
+	int main_digits[POWER_VERSION_DIGITS] = {0};
+	int option_digits[POWER_VERSION_DIGITS] = {0};
+	int option_present = 0;
+	int *digits[POWER_VERSION_DIGITS] = {idata_0, idata_1, idata_2, idata_3, idata_4, idata_5, idata_6, idata_7};
+	int ret = power_version_read_all(fd, main_digits, option_digits, &option_present);
+
+	if(ret != 0) return ret;
+	for(int i = 0; i < POWER_VERSION_DIGITS; i++) {
+		*digits[i] = main_digits[i];
 	}
 	return 0;
 }

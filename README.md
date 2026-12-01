@@ -73,6 +73,7 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 | 오도메트리 0 으로 되돌리기 | `ros2 topic pub --once /pose_reset std_msgs/msg/Int32 "{data: 1}"` |
 | 구동 보드 펌웨어 날짜·버전 | `ros2 service call /drive_version_read_cmd interfaces/srv/PowerVersionRead "{}"` |
 | 전원 보드 펌웨어 날짜·버전 | `ros2 service call /power_version_read_cmd interfaces/srv/PowerVersionRead "{}"` |
+| 옵션 보드(리프트·컨베이어) 펌웨어 날짜·버전 | `ros2 service call /option_version_read_cmd interfaces/srv/PowerVersionRead "{}"` (옵션 보드가 없으면 `command_result: false`) |
 | 오도메트리 보정 배율 보기 | `ros2 param get /tetra_wheel_driver odom_linear_scale` |
 | 구형 구동 보드인지 확인 | `ros2 topic echo --once /drive_board_incompatible` |
 | 리프트 위치 보기 (MH, `lift_position_option`) | `ros2 topic echo /lift_status` |
@@ -139,7 +140,7 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 | 발행 | `/lift_status` | `std_msgs/Int32` | `lift_position_option` 일 때 10 Hz. 0 = 가장 높음 ~ 764 = 가장 낮음 |
 | 서비스 | `led_cmd`, `led_toggle_cmd`, `turn_on_cmd` | `LedControl`, `LedToggleControl`, `ToggleOn` | LED (`turn_on_cmd` 는 보드 LT = LED 채널, 리프트 아님) |
 | 서비스 | `power_outport_cmd`, `power_single_outport_cmd`, `power_enable_cmd`, `power_single_enable_cmd`, `power_io_status_cmd`, `power_wheel_enable_cmd` | `Power*` | 출력 포트·IO |
-| 서비스 | `power_parameter_read_cmd`, `power_parameter_write_cmd`, `power_data_read_cmd`, `power_adc_read_cmd`, `power_version_read_cmd`, `log_cmd` | `Power*`, `Integrallog` | 보드 파라미터·데이터 |
+| 서비스 | `power_parameter_read_cmd`, `power_parameter_write_cmd`, `power_data_read_cmd`, `power_adc_read_cmd`, `power_version_read_cmd`, `option_version_read_cmd`, `log_cmd` | `Power*`, `Integrallog` | 보드 파라미터·데이터 |
 | 서비스 | `power_sonar_read_cmd`, `power_sonar_start_cmd` | `PowerSonarRead`, `PowerSonarCmd` | 초음파 |
 | 서비스 | `conveyor_auto_move_cmd` | `ConveyorAutoMovement` | 보드 CN = **리프트** (H: 0 원점·1 중간·2 최대, M 리프트 컨베이어: 0 내림·1 올림) |
 | 서비스 | `conveyor_manual_move_cmd` | `ConveyorManualMovement` | 보드 CC = 컨베이어 (0 정지·1 정회전·2 역회전) |

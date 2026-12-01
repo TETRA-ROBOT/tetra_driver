@@ -69,6 +69,7 @@ RS232 포트 설정과 패킷 읽기·쓰기는 `tetra_serial` 패키지(`tetra_
 - **`/power_data_read_cmd`**: 전원 데이터를 읽습니다.
 - **`/power_adc_read_cmd`**: ADC 데이터를 읽습니다.
 - **`/power_version_read_cmd`**: 전원 모듈의 버전을 읽습니다.
+- **`/option_version_read_cmd`**: 옵션 보드(리프트·컨베이어) 버전을 읽습니다. 전원 보드는 VR 응답 뒤에 옵션 보드 프레임을 하나 더 보낸다 (실기 2026-12-01 H). 옵션 보드가 없으면 `command_result: false`.
 - **`/tetra_power_driver/raw_command`** (`interfaces/srv/BoardRawCommand`): 전원 보드에 임의 바이트를 보내고 응답을 그대로 받습니다 (관리자 "보드 명령 테스트"). 루트 `README.md` 의 "보드 명령 테스트" 참고.
 
 ### 초음파(Ultrasonic) 옵션 서비스

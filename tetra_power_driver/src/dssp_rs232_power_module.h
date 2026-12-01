@@ -26,6 +26,8 @@ int  dssp_rs232_conveyor_module_data_read(int *idata_0, int *idata_1, int *idata
 int  dssp_rs232_power_module_data_read(int *idata_0, int *idata_1, int *idata_2, int *idata_3, int *idata_4, int *idata_5, int *idata_6, 
                                             int *idata_7, int *idata_8, int *idata_9, int *idata_10, int *idata_11);    
 int  dssp_rs232_power_module_version_read(int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5, int *idata_6, int *idata_7);
+/* 옵션 보드 버전 8글자. 옵션 보드가 없거나(전원 보드가 두 번째 프레임을 보내지 않음) 읽지 못하면 0 이 아닌 값 */
+int  dssp_rs232_power_module_option_version_read(int digits[8]);
 int  dssp_rs232_power_module_sonar_read(int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5);                                                                                                                               
 int  dssp_rs232_power_module_set_charging_ready(int on);
 //sampling read

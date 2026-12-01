@@ -55,6 +55,10 @@ int  conveyor_data_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *i
 int  power_data_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5, int *idata_6, int *idata_7, 
                           int *idata_8, int *idata_9,int *idata_10, int *idata_11);
 int  power_version_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5, int *idata_6, int *idata_7); 
+/* VR 응답의 ASCII 글자 수 (보드 종류, 연도 2, 월 2, 일 2, 버전) */
+#define POWER_VERSION_DIGITS 8
+/* VR 한 번으로 전원 보드와, 달려 있으면 옵션 보드(리프트·컨베이어) 버전을 함께 읽는다. 전원 보드를 못 읽으면 0 이 아닌 값 */
+int  power_version_read_all(int fd, int main_digits[POWER_VERSION_DIGITS], int option_digits[POWER_VERSION_DIGITS], int *option_present);
 int  power_sonar_read(int fd, int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5);                                                                               
 int  power_charging_ready(int fd, int on);
 //Power

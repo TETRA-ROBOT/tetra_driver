@@ -193,6 +193,16 @@ int  dssp_rs232_power_module_version_read(int *idata_0, int *idata_1, int *idata
 	return ret;
 }
 
+int  dssp_rs232_power_module_option_version_read(int digits[8])
+{
+	int main_digits[POWER_VERSION_DIGITS] = {0};
+	int option_present = 0;
+	int ret = power_version_read_all(_power, main_digits, digits, &option_present);
+
+	if(ret != 0) return ret;
+	return option_present ? 0 : -6;
+}
+
 int  dssp_rs232_power_module_sonar_read(int *idata_0, int *idata_1, int *idata_2, int *idata_3,int *idata_4, int *idata_5) 
 {
 	int ret;
