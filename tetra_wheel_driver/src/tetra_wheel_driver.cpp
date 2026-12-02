@@ -23,6 +23,7 @@
 #include "interfaces/srv/board_raw_command.hpp"
 #include "tetra_serial/raw_command_service.hpp"
 #include "tetra_serial/renamed_parameter.hpp"
+#include "tetra_serial/rs232_common.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -42,12 +43,12 @@ extern "C"
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
-#include <bitset>
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <string>
 #include <algorithm>
+#include "motion_guard.hpp"
 #include "odom_scale.hpp"
 
 using namespace std;
@@ -60,7 +61,6 @@ double m_dWheel_Distance = 0.4330; // m
 double m_dTread_Width = 0.04;      // m
 
 // serial
-int com_port = 0;
 char port[64] = {0,};
 
 // calc
@@ -72,21 +72,15 @@ double coordinates[3] = {0.0, }; // x, y, theta
 double dt = 0.0;
 double velocity[3] = {0.0, };
 
-// cmd_vel
-double input_linear = 0.0, input_angular = 0.0;
+// cmd_vel: linear·angular 는 마지막으로 받은 명령, control_* 은 보드로 보내는 값 (램프·비상정지·범퍼를 거친 값)
 double control_linear = 0.0, control_angular = 0.0;
-double linear = 0.0, angular = 0.0, bt_linear = 0.0, bt_angular = 0.0;
+double linear = 0.0, angular = 0.0;
 int m_old_accel_data = 50;
 
 // Pose
 double m_dX_pos = 0.0;
 double m_dY_pos = 0.0;
 double m_dTheta = 0.0;
-int Reset = 0;
-
-// Velocity
-double m_dVelocity_l = 0.0;
-double m_dVelocity_r = 0.0;
 
 // bumper & emg
 int m_bumper_data = 0;
@@ -172,56 +166,20 @@ void PrintMotorErrorLog(const char* side, int error_code) {
 	printf("==================================================\n\n");
 }
 
-constexpr int BUMPER_FRONT_MASK = 0x01;
-constexpr int SERVO_MASK = 0x02;
-constexpr int BUMPER_BACK_MASK = 0x08;
-
+// 뒤쪽 서보 스위치 (bumper_data 0x02 가 꺼져 있으면 ON). 서보 스위치가 없는 구형 M 은 이 비트가 늘 0 이다
 bool IsServoEnabled(int data)
 {
-	return (data & SERVO_MASK) == 0;
-}
-
-bool IsFrontBumperActive(int data)
-{
-	return (data & BUMPER_FRONT_MASK) != 0;
-}
-
-bool IsBackBumperActive(int data)
-{
-	return (data & BUMPER_BACK_MASK) != 0;
-}
-
-void PrintBumperServoState(int data)
-{
-	std::bitset<4> bits(static_cast<unsigned long>(data));
-	printf("[bumper/servo] %s -> servo:%s front:%s back:%s\n",
-		bits.to_string().c_str(),
-		IsServoEnabled(data) ? "ON" : "OFF",
-		IsFrontBumperActive(data) ? "ON" : "OFF",
-		IsBackBumperActive(data) ? "ON" : "OFF");
+	return (data & motion_guard::kServoSwitchOffMask) == 0;
 }
 
 // Position move
-int m_iPOS_Y = 0;
-int m_iPOS_Theta = 0;
 bool bPosition_mode_flag = false;
-
-// emg one time check flag
-bool m_bCheck_emg = true;
-
-// Joystick value
-double joy_linear = 1.0;
-double joy_angular = 1.0;
 
 // Parameter data
 int m_iParam = 0;
 
 // ekf_localization
 bool m_bEKF_option = false;
-bool m_bForwardCheck = false;
-
-// Joystick Enable & Disable
-bool m_bFlag_joy_enable = false;
 
 // Flags to control callback execution
 bool m_bpending_ = true;
@@ -243,6 +201,8 @@ bool m_bPublishOdomCovariance = false;
 constexpr int kMotorErrorNone = 48;
 constexpr int kMotorErrorEmergencyStop = 49;
 constexpr int kMotorErrorUnderVoltage = 53;
+// tetra_power_driver 가 전원 보드를 읽지 못하면 /power_status 에 보내는 값
+constexpr int kPowerBoardNoResponse = -10;
 
 class TETRAWheelDriver: public rclcpp::Node
 {
@@ -257,7 +217,7 @@ public:
 		this->declare_parameter("tread_width", 0.0);
 		this->declare_parameter("cmd_vel_timeout", 0.5);
 		// 속도 상한. 기본값은 Nav2 velocity smoother 의 최대값(2.0 m/s, 2.0 rad/s)이라 평소 주행에는 영향이 없고,
-		// 조이스틱 누적값이나 잘못된 명령이 보드 한계(약 32 m/s)까지 그대로 가는 것만 막는다
+		// 잘못된 명령이 보드 한계(약 32 m/s)까지 그대로 가는 것만 막는다. 조이스틱 배율도 이 값까지만 올라간다
 		this->declare_parameter("max_linear_velocity", 2.0);
 		this->declare_parameter("max_angular_velocity", 2.0);
 		// Nav2 명령은 cmd_vel_nav → velocity_smoother → collision_monitor → cmd_vel_nav2 로 온다.
@@ -329,6 +289,7 @@ public:
 		if(custom_tread_width > 0.0) m_dTread_Width = custom_tread_width;
 
 		SetupOdomScale();
+		SetupSafetyParameters();
 
 		RCLCPP_INFO(this->get_logger(), "TETRA Wheel Driver Initialized (Model: %s, Wheel Radius: %.4fm, Wheel Dist: %.4fm, EKF: %d)",
 			robot_model.c_str(), m_dWheel_Radius, m_dWheel_Distance, m_bEKF_option);
@@ -348,13 +309,19 @@ public:
 
 		// subscribe list
 		joy_subscriber = this->create_subscription<sensor_msgs::msg::Joy>("joy", rclcpp::SensorDataQoS(), std::bind(&TETRAWheelDriver::joyCallback, this, _1));
+		// 속도 명령은 reliable 로 받는다. best effort 로 받으면 정지(0) 명령 하나를 잃었을 때 cmd_vel_timeout 동안 마지막 명령으로 계속 간다.
+		// 보내는 쪽이 모두 reliable 이라 짝이 맞는다 (2026-12-02 확인: collision_monitor·docking_server 실측, 웹 API rclnodejs 기본 QoS,
+		// tetra_docking 의 QoS(1), 오도메트리 보정 노드). best effort 로 보내는 노드를 새로 붙이면 이 토픽을 받지 못한다.
+		// 깊이는 1 이다: spin_some 은 주기마다 토픽당 메시지 하나만 꺼내므로, 30Hz 보다 빨리 보내는 쪽(도킹 서버 50Hz)이 있으면 큐에 쌓인
+		// 지난 명령을 차례로 쓰느라 정지 명령이 늦는다 (깊이 10 에서 가상 보드 정지가 0.2초 늦었다)
+		const rclcpp::QoS velocity_command_qos = rclcpp::QoS(1).reliable();
 		if(use_raw_nav_cmd)
 		{
 			RCLCPP_WARN(this->get_logger(), "use_raw_nav_cmd=true: collision_monitor 를 거치지 않은 cmd_vel_nav 도 받습니다");
-			cmd_vel_subscriber = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel_nav", rclcpp::SensorDataQoS(), std::bind(&TETRAWheelDriver::velCallback, this, _1));
+			cmd_vel_subscriber = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel_nav", velocity_command_qos, std::bind(&TETRAWheelDriver::velCallback, this, _1));
 		}
-		cmd_vel_subscriber2 = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel_nav2", rclcpp::SensorDataQoS(), std::bind(&TETRAWheelDriver::velCallback2, this, _1));
-		cmd_vel_manual_subscriber = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel_manual", rclcpp::SensorDataQoS(), std::bind(&TETRAWheelDriver::Manual_velCallback, this, _1));
+		cmd_vel_subscriber2 = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel_nav2", velocity_command_qos, std::bind(&TETRAWheelDriver::velCallback2, this, _1));
+		cmd_vel_manual_subscriber = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel_manual", velocity_command_qos, std::bind(&TETRAWheelDriver::Manual_velCallback, this, _1));
 		acc_subscriber = this->create_subscription<std_msgs::msg::Int32>("accel_vel", 10, std::bind(&TETRAWheelDriver::accelCallback, this, _1));
 		pose_reset_subscriber = this->create_subscription<std_msgs::msg::Int32>("pose_reset", 10, std::bind(&TETRAWheelDriver::pose_resetCallback, this, _1));
 		servo_on_subscriber = this->create_subscription<std_msgs::msg::Int32>("servo_on", 10, std::bind(&TETRAWheelDriver::servo_onCallback, this, _1));
@@ -493,7 +460,9 @@ public:
 
 		dssp_rs232_drv_module_set_drive_err_reset();
 		usleep(1000);
-		dssp_rs232_drv_module_set_servo(1);
+		// 켜면 안 되는 상태(서보 스위치 OFF, 웹 비상정지 등 서보 OFF 요청, 전원 보드 끊김)면 에러만 지우고 서보는 켜지 않는다.
+		// 예전에는 비상정지 '1' 이 보이면 그런 상태에서도 1초마다 서보를 켰다
+		if(ServoBlockedReason() == nullptr) dssp_rs232_drv_module_set_servo(1);
 		last_fault_reset_ = std::chrono::steady_clock::now();
 		if(hard_fault) fault_reset_count_++;
 	}
@@ -507,6 +476,29 @@ public:
 	}
 
 	bool IsFaultLatched() const { return fault_latched_; }
+
+	// 전원 보드가 끊겼다 (tetra_power_driver 가 /power_status -10 을 보냄). 비상정지·배터리 상태를 모르므로 드라이버가 서보를 켜지 않는다
+	bool power_board_down_ = false;
+	// 운영자(servo_on 2, servo_cmd 0, 웹 비상정지)나 전원 드라이버가 서보를 껐다. servo_on 1 / servo_cmd 1 로만 풀린다
+	bool servo_off_requested_ = false;
+
+	// 드라이버가 스스로(보드 초기화·재연결·보드 재시작·에러 리셋·파라미터 쓰기 뒤·서보 스위치) 서보를 켜도 되는가.
+	// 안 되면 그 이유, 되면 nullptr. 운영자의 서보 ON(servo_on 1, servo_cmd 1)은 이것과 상관없이 따른다
+	const char * ServoBlockedReason() const
+	{
+		if(fault_latched_) return "모터 에러로 멈춘 상태 (servo_on 1 로 해제)";
+		if(servo_released_by_emg_) return "비상정지 버튼으로 서보를 푼 상태";
+		if(power_board_down_) return "전원 보드 통신 끊김";
+		if(servo_off_requested_) return "서보 OFF 요청 상태 (servo_on 1 또는 servo_cmd 1 로 켬)";
+		if(!IsServoEnabled(m_bumper_data)) return "서보 스위치 OFF";
+		return nullptr;
+	}
+
+	// 바퀴에 속도를 주고 있지 않다 (보낸 명령 기준)
+	static bool AreWheelsIdle()
+	{
+		return linear == 0.0 && angular == 0.0 && control_linear == 0.0 && control_angular == 0.0;
+	}
 
 	// 비상정지 버튼으로 서보를 푸는 동작 (emg_releases_servo).
 	// 누르면 바로 서보를 끄고, 버튼이 풀린 상태가 kEmgReleaseCycles 주기 이어지면 에러를 지우고 서보를 다시 켠다.
@@ -531,12 +523,7 @@ public:
 		{
 			emg_clear_cycles_ = 0;
 			if(servo_released_by_emg_) return;
-			{
-				// 풀린 뒤 예전 명령으로 다시 출발하지 않게 한다
-				std::lock_guard<std::mutex> lock(mutex_);
-				linear = 0.0;
-				angular = 0.0;
-			}
+			// 풀린 뒤 예전 명령으로 다시 출발하지 않는 것은 emergency_hold_ 가 맡는다
 			dssp_rs232_drv_module_set_servo(0);
 			servo_released_by_emg_ = true;
 			RCLCPP_WARN(this->get_logger(), "비상정지 버튼이 눌려 서보를 풉니다");
@@ -548,14 +535,94 @@ public:
 		emg_clear_cycles_ = 0;
 		dssp_rs232_drv_module_set_drive_err_reset();
 		usleep(1000);
-		// 모터 에러로 멈춰 둔 상태이거나 서보 버튼이 꺼져 있으면 비상정지가 풀려도 켜지 않는다
-		if(!IsFaultLatched() && IsServoEnabled(m_bumper_data))
+		// 모터 에러로 멈춰 둔 상태, 서보 스위치 OFF, 전원 보드 끊김이면 비상정지가 풀려도 켜지 않는다
+		const char * blocked = ServoBlockedReason();
+		if(blocked != nullptr)
 		{
-			dssp_rs232_drv_module_set_velocitymode();
-			usleep(10000);
-			dssp_rs232_drv_module_set_servo(1);
+			RCLCPP_WARN(this->get_logger(), "비상정지가 풀렸지만 서보를 켜지 않습니다: %s", blocked);
+			return;
 		}
+		dssp_rs232_drv_module_set_velocitymode();
+		usleep(10000);
+		dssp_rs232_drv_module_set_servo(1);
 		RCLCPP_INFO(this->get_logger(), "비상정지가 풀려 서보를 다시 켭니다");
+	}
+
+	// 비상정지 뒤 명령 잠금과 범퍼 정지 (motion_guard.hpp)
+	motion_guard::EmergencyHold emergency_hold_;
+	motion_guard::BumperGuard bumper_guard_;
+	motion_guard::JoystickMapper joystick_;
+	// 진행 방향 범퍼가 눌리면 그쪽 명령을 막는다. 구동 보드는 범퍼로 서보를 끄지 않는다 (tetra_util bumper_guard.cpp)
+	bool bumper_stop_ = true;
+	rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr safety_parameter_callback_;
+
+	void SetupSafetyParameters()
+	{
+		bumper_stop_ = this->declare_parameter("bumper_stop", true);
+		motion_guard::JoystickLimits limits;
+		limits.max_linear = m_dMaxLinearVelocity;
+		limits.max_angular = m_dMaxAngularVelocity;
+		limits.deadman_button = static_cast<int>(this->declare_parameter("joy_deadman_button", -1));
+		joystick_ = motion_guard::JoystickMapper(limits);
+		// 도킹 등에서 잠깐 끌 수 있게 실행 중에도 바꿀 수 있다 (ros2 param set /tetra_wheel_driver bumper_stop false)
+		safety_parameter_callback_ = this->add_post_set_parameters_callback(
+			std::bind(&TETRAWheelDriver::OnSafetyParametersSet, this, std::placeholders::_1));
+		RCLCPP_INFO(this->get_logger(), "범퍼 정지: %s, 조이스틱 데드맨 버튼: %d", bumper_stop_ ? "켬" : "끔", limits.deadman_button);
+	}
+
+	void OnSafetyParametersSet(const std::vector<rclcpp::Parameter> & parameters)
+	{
+		for(const rclcpp::Parameter & parameter : parameters)
+		{
+			if(parameter.get_name() != "bumper_stop") continue;
+			bumper_stop_ = parameter.as_bool();
+			if(!bumper_stop_) bumper_guard_.Clear();
+			RCLCPP_WARN(this->get_logger(), "범퍼 정지를 %s", bumper_stop_ ? "켭니다" : "끕니다");
+		}
+	}
+
+	// 받은 명령(linear, angular)에서 이번 주기 보드로 보낼 값(control_*)을 만든다.
+	// 비상정지 동안과 풀린 뒤 0 명령 전까지는 0, 눌린 범퍼 쪽 명령은 0, 나머지는 상한을 자르고 선속도만 램프를 거친다
+	void UpdateControlCommand()
+	{
+		const motion_guard::Command received{linear, angular};
+		switch(emergency_hold_.Update(IsEmergencyStopActive(), received))
+		{
+			case motion_guard::EmergencyHold::Change::kEngaged:
+				RCLCPP_WARN(this->get_logger(), "비상정지: 바퀴 명령을 0 으로 둡니다. 풀린 뒤 0 속도 명령을 받아야 다시 움직입니다");
+				break;
+			case motion_guard::EmergencyHold::Change::kReleased:
+				RCLCPP_INFO(this->get_logger(), "비상정지가 풀리고 0 속도 명령을 받아 주행 명령을 다시 받습니다");
+				break;
+			default:
+				break;
+		}
+		if(emergency_hold_.Holding())
+		{
+			control_linear = 0.0;
+			control_angular = 0.0;
+			return;
+		}
+		const motion_guard::Command allowed = bumper_guard_.Filter({ClampLinear(linear), ClampAngular(angular)});
+		control_linear = motion_guard::RampLinear(allowed.linear, bumper_guard_.FilterRamped(control_linear));
+		control_angular = allowed.angular;
+	}
+
+	// 범퍼 상태를 새로 읽은 주기에 부른다 ('AA' 응답이 온 주기)
+	void UpdateBumperGuard()
+	{
+		if(!bumper_stop_) return;
+		const motion_guard::BumperGuard::Events events = bumper_guard_.Update(m_bumper_data, {linear, angular});
+		if(events.front_engaged)
+		{
+			RCLCPP_WARN(this->get_logger(), "앞 범퍼가 눌려 전진 명령을 막습니다 (bumper_data 0x%X). 범퍼가 풀린 뒤 0 이나 후진 명령을 받으면 풉니다", m_bumper_data);
+		}
+		if(events.back_engaged)
+		{
+			RCLCPP_WARN(this->get_logger(), "뒤 범퍼가 눌려 후진 명령을 막습니다 (bumper_data 0x%X). 범퍼가 풀린 뒤 0 이나 전진 명령을 받으면 풉니다", m_bumper_data);
+		}
+		if(events.front_released) RCLCPP_INFO(this->get_logger(), "앞 범퍼 정지를 풉니다");
+		if(events.back_released) RCLCPP_INFO(this->get_logger(), "뒤 범퍼 정지를 풉니다");
 	}
 
 	// 일시적인 노이즈로 오탐하지 않도록 구형 ACK 가 연속으로 들어올 때만 비호환으로 판정한다.
@@ -696,7 +763,8 @@ public:
 		return m_dWheel_Radius * 2.0 * M_PI * (d_rpm / 60.0);
 	}
 
-	void SetMoveCommand(double fLinear_vel, double fAngular_vel)
+	// 바퀴 속도를 보낸다. 반환: 보드가 아무 응답도 하지 않았으면 false (그 주기의 나머지 읽기를 건너뛴다)
+	bool SetMoveCommand(double fLinear_vel, double fAngular_vel)
 	{
 		double Left_Wheel_vel = 0.0;
 		double Right_Wheel_vel = 0.0;
@@ -704,10 +772,13 @@ public:
 
 		int iData1 = 1000.0 * RPM_to_ms(Left_Wheel_vel);
 		int iData2 = 1000.0 * RPM_to_ms(Right_Wheel_vel);
-		int ret = dssp_rs232_drv_module_set_velocity2(iData1, iData2, &m_dX_pos, &m_dY_pos, &m_dTheta, &m_dVelocity_l, &m_dVelocity_r, &m_bumper_data, &m_emg_state);
+		// 보드가 재는 바퀴 속도. 응답 형식상 받기만 하고 쓰지 않는다
+		double measured_left = 0.0, measured_right = 0.0;
+		int ret = dssp_rs232_drv_module_set_velocity2(iData1, iData2, &m_dX_pos, &m_dY_pos, &m_dTheta, &measured_left, &measured_right, &m_bumper_data, &m_emg_state);
 		UpdateDriveBoardCompatibility();
-		if(ret == -2) dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code);
-		else return;
+		if(ret == RS232_NO_REPLY) return false;
+		if(ret != -2) return true;
+		if(dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code) == RS232_NO_REPLY) return false;
 		
 		// 에러가 있으면 일단 서보를 끈다. 다시 켤지는 메인 루프의 HandleMotorErrors 가 정한다
 		if(m_left_error_code != kMotorErrorNone || m_right_error_code != kMotorErrorNone)
@@ -715,6 +786,7 @@ public:
 			usleep(1000);
 			dssp_rs232_drv_module_set_servo(0); // Servo Off
 		}
+		return true;
 	}
 	
 	// Callbacks
@@ -758,119 +830,178 @@ public:
 		}
 	}
 
+	// 조이스틱 (motion_guard::JoystickMapper). 움직일 때만 다른 명령을 덮고, 손을 떼면 0 을 한 번 보낸 뒤 손을 놓는다
 	void joyCallback(const sensor_msgs::msg::Joy::SharedPtr joy)
 	{
-		if(joy->buttons.size() > 9)
+		const motion_guard::JoystickMapper::Result result = joystick_.Update(joy->axes, joy->buttons);
+		if(result.enabled_changed)
 		{
-			if(joy->buttons[8])
-			{
-				m_bFlag_joy_enable = false;
-			}
-			if(joy->buttons[9])
-			{
-				m_bFlag_joy_enable = true;
-			}
+			RCLCPP_INFO(this->get_logger(), "조이스틱 주행을 %s", joystick_.Enabled() ? "켭니다" : "끕니다");
 		}
-
-		if(m_bFlag_joy_enable)
-		{
-			if(joy->axes.size() > 5)
-			{
-				if(joy->axes[4])
-				{
-					bt_angular += joy_angular * joy->axes[4];
-				}
-				if(joy->axes[5])
-				{
-					bt_linear += joy_linear * joy->axes[5];
-				}
-			}
-
-			if(joy->buttons.size() > 5)
-			{
-				if(joy->buttons[0])
-				{
-					joy_angular -= 1.0;
-					if(joy_angular < 0) joy_angular = 0;
-				}
-				if(joy->buttons[1])
-				{
-					joy_linear -= 1.0;
-					if(joy_linear < 0) joy_linear = 0;
-				}
-				if(joy->buttons[2])
-				{
-					joy_angular += 1.0;
-				}
-				if(joy->buttons[3])
-				{
-					joy_linear += 1.0;
-				}
-				if(joy->buttons[5])
-				{
-					bt_linear = 0;
-					bt_angular = 0;
-					joy_linear = 1.0;
-					joy_angular = 1.0;
-				}
-			}
-			
-			if(joy->axes.size() > 2)
-			{
-				linear = (joy_linear * (double)joy->axes[1] + bt_linear) / 3.0;
-				angular = ((double)joy_angular * (joy->axes[1] >= 0 ? joy->axes[2] : (joy->axes[2] * -1)) + bt_angular) / 3.0;
-				MarkVelocityCommand();
-			}
-		}
+		if(!result.publish) return;
+		linear = result.command.linear;
+		angular = result.command.angular;
+		MarkVelocityCommand();
 	}
 
 	void pose_resetCallback(const std_msgs::msg::Int32::SharedPtr msg)
 	{
-		Reset = msg->data;
-		if(Reset == 1)
-		{
-			dssp_rs232_drv_module_reset_odometry();
-			odom_scale_restart = true;
-			Reset = 0;
-		}
+		if(msg->data != 1) return;
+		dssp_rs232_drv_module_reset_odometry();
+		// 보드 오도메트리가 0 으로 돌아가므로 속도 계산 기준도 새로 잡는다.
+		// 예전에는 first 를 세우지 않아 다음 주기 twist 가 (0 - 이전 위치) / dt 로 튀었다 (5 m 에서 리셋하면 약 -150 m/s)
+		RestartOdometryBaseline();
 	}
 
+	// 보드 오도메트리가 0 부터 다시 시작한다 (pose_reset, 보드 초기화·재시작). 다음 주기는 기준만 잡고 /odom 을 내지 않는다
+	void RestartOdometryBaseline()
+	{
+		first = true;
+		odom_scale_restart = true;
+		board_pose_valid_ = false;
+	}
+
+	// 보드가 순간 정전으로 다시 켜졌는지 (motion_guard::LooksLikeBoardRestart). 보드 좌표(m, rad)로 본다
+	bool DetectBoardRestart(const odom_scale::Pose2D & board)
+	{
+		const odom_scale::Pose2D previous = last_board_pose_;
+		const bool restarted = board_pose_valid_ && motion_guard::LooksLikeBoardRestart(previous, board);
+		last_board_pose_ = board;
+		board_pose_valid_ = true;
+		if(restarted)
+		{
+			RCLCPP_WARN(this->get_logger(), "구동보드 오도메트리가 (%.2f m, %.2f m, %.0f°) 에서 원점으로 돌아갔습니다. 보드가 다시 켜진 것으로 보고 다시 초기화합니다",
+				previous.x, previous.y, previous.theta * 180.0 / M_PI);
+		}
+		return restarted;
+	}
+
+	odom_scale::Pose2D last_board_pose_;
+	bool board_pose_valid_ = false;
+
+	// /servo_on: 1 = 속도 모드로 서보 ON, 2 = 서보 OFF, 3 = 위치 모드로 서보 ON (웹 서보 버튼, 전원 드라이버가 끊김 동안 2)
 	void servo_onCallback(const std_msgs::msg::Int32::SharedPtr msg)
 	{
-		int m_idata = msg->data;
-		if(m_idata == 1)
-		{
-			ClearFaultLatch();
-			bPosition_mode_flag = false;
-			dssp_rs232_drv_module_set_velocitymode();
-			usleep(10000);
-			dssp_rs232_drv_module_set_servo(1);
-			m_idata = 0;
-		}
-		else if(m_idata == 2)
-		{
-			dssp_rs232_drv_module_set_servo(0);
-			m_idata = 0;
-		}
-		else if(m_idata == 3)
-		{
-			ClearFaultLatch();
-			bPosition_mode_flag = true;
-			dssp_rs232_drv_module_set_positionmode();
-			usleep(10000);
-			dssp_rs232_drv_module_set_servo(1);
-			m_idata = 0;
-		}
+		if(msg->data == 1 || msg->data == 3) EnergizeServoOnRequest(msg->data == 3);
+		else if(msg->data == 2) ReleaseServoOnRequest();
+	}
+
+	// 운영자가 서보를 켰다: 멈춰 둔 고장·서보 OFF 요청을 풀고 켠다. 반환: 보드 응답 (servo 명령)
+	int EnergizeServoOnRequest(bool position_mode)
+	{
+		ClearFaultLatch();
+		servo_off_requested_ = false;
+		bPosition_mode_flag = position_mode;
+		if(position_mode) dssp_rs232_drv_module_set_positionmode();
+		else dssp_rs232_drv_module_set_velocitymode();
+		usleep(10000);
+		return dssp_rs232_drv_module_set_servo(1);
+	}
+
+	// 운영자(웹 서보 버튼·웹 비상정지)나 전원 드라이버가 서보를 껐다. 다시 켜라는 요청이 올 때까지 드라이버가 스스로 켜지 않는다
+	int ReleaseServoOnRequest()
+	{
+		servo_off_requested_ = true;
+		return dssp_rs232_drv_module_set_servo(0);
 	}
 
 	void power_statusCallback(const std_msgs::msg::Int32::SharedPtr msg)
 	{
-		int m_idata = msg->data;
-		if(m_idata == -10)
+		if(msg->data == kPowerBoardNoResponse)
 		{
+			if(!power_board_down_) RCLCPP_ERROR(this->get_logger(), "전원 보드가 응답하지 않아 서보를 끕니다. 다시 붙어도 서보는 운영자가 켤 때까지 꺼 둡니다");
+			power_board_down_ = true;
 			dssp_rs232_drv_module_set_servo(0);
-			printf("[Error]: Power Board Error !!! \n");
+			return;
 		}
+		// 전원 드라이버는 보드를 읽은 주기에만 0 이상을 보낸다
+		if(msg->data >= 0 && power_board_down_)
+		{
+			power_board_down_ = false;
+			RCLCPP_INFO(this->get_logger(), "전원 보드가 다시 응답합니다");
+		}
+	}
+
+	// 보드 초기화. 펌웨어를 새로 올린 보드는 속도 모드가 아닌 상태로 부팅해 velocity2 를 FLAG_FAIL(02 32 03)로 거부하므로 서보 ON 전에 모드를 명시한다.
+	// 서보는 켜도 될 때만 켠다 (ServoBlockedReason). 예전에는 재연결할 때마다 무조건 켜서 모터 고장으로 멈춰 둔 서보, 꺼 둔 서보 스위치,
+	// 비상정지로 푼 서보, 전원 보드 끊김·웹 비상정지로 끈 서보가 다시 켜졌다.
+	// 반환: 보드가 응답했으면 true. 응답이 없으면(꺼짐) 나머지 명령을 보내지 않는다 (명령마다 0.2초씩 기다린다)
+	bool InitDriveBoard()
+	{
+		const int reset_ret = dssp_rs232_drv_module_set_drive_err_reset();
+		if(reset_ret == RS232_NO_REPLY || reset_ret == -2) return false;
+		usleep(10000);
+		dssp_rs232_drv_module_set_parameter(6, m_old_accel_data);
+		usleep(10000);
+		dssp_rs232_drv_module_set_velocitymode();
+		bPosition_mode_flag = false;
+		usleep(10000);
+		// 서보 스위치 상태를 먼저 읽는다. 예전 m_bflag_bumper(스위치로 서보를 끈 상태)가 남아 있으면 스위치 처리가 어긋난다
+		if(dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code) != 0)
+		{
+			// 스위치를 모르면 켜지 않는다. 다음에 스위치가 ON 으로 읽히면 FollowServoSwitch 가 켠다
+			m_bflag_bumper = true;
+			RCLCPP_WARN(this->get_logger(), "보드 초기화: 서보 스위치 상태를 읽지 못해 서보를 아직 켜지 않습니다");
+			return true;
+		}
+		m_bflag_bumper = !IsServoEnabled(m_bumper_data);
+		const char * blocked = ServoBlockedReason();
+		if(blocked != nullptr)
+		{
+			RCLCPP_WARN(this->get_logger(), "보드 초기화: 서보를 켜지 않습니다 (%s)", blocked);
+			return true;
+		}
+		dssp_rs232_drv_module_set_servo(1);
+		usleep(10000);
+		return true;
+	}
+
+	// 뒤쪽 서보 스위치(bumper_data 0x02)를 따른다: 스위치를 끄면 서보를 끄고 에러를 지우며, 켜면 서보를 켠다 (켜도 될 때만)
+	void FollowServoSwitch()
+	{
+		// 비상정지로 서보를 푼 동안(emg_releases_servo)은 스위치 처리를 풀린 뒤로 미룬다
+		if(IsServoReleasedByEmergencyStop()) return;
+		if(!IsServoEnabled(m_bumper_data))
+		{
+			if(m_bflag_bumper) return;
+			printf("!! SERVO OFF !! \n");
+			dssp_rs232_drv_module_set_servo(0);
+			usleep(1000);
+			dssp_rs232_drv_module_set_drive_err_reset();
+			usleep(1000);
+			m_bflag_bumper = true;
+			return;
+		}
+		if(!m_bflag_bumper) return;
+		m_bflag_bumper = false;
+		const char * blocked = ServoBlockedReason();
+		if(blocked != nullptr)
+		{
+			RCLCPP_WARN(this->get_logger(), "서보 스위치가 켜졌지만 서보를 켜지 않습니다: %s", blocked);
+			return;
+		}
+		printf("!! SERVO ON !! \n");
+		dssp_rs232_drv_module_set_servo(1);
+	}
+
+	// 파라미터 쓰기·모드 바꾸기는 서보를 껐다 켠다. 바퀴에 속도를 주는 중이면 그 사이 바퀴가 풀렸다 다시 잡히므로 받지 않는다
+	bool RefuseServoToggle(const char * service_name, bool must_be_idle)
+	{
+		if(!must_be_idle || AreWheelsIdle()) return false;
+		RCLCPP_WARN(this->get_logger(), "%s 거부: 바퀴에 속도를 주는 중입니다. 로봇을 세운 뒤 다시 요청하세요", service_name);
+		return true;
+	}
+
+	// 서보를 껐다가 켜도 될 때만 다시 켠다
+	void RestoreServoAfterToggle(const char * service_name)
+	{
+		const char * blocked = ServoBlockedReason();
+		if(blocked == nullptr)
+		{
+			dssp_rs232_drv_module_set_servo(1);
+			return;
+		}
+		RCLCPP_WARN(this->get_logger(), "%s 뒤 서보를 다시 켜지 않습니다: %s", service_name, blocked);
 	}
 
 private:
@@ -923,36 +1054,39 @@ private:
 
 	bool Parameter_Write_Command(const std::shared_ptr<interfaces::srv::ParameterWrite::Request> request, const std::shared_ptr<interfaces::srv::ParameterWrite::Response> response)
 	{
+		response->command_result = false;
+		if(RefuseServoToggle("param_write_cmd", true)) return true;
 		dssp_rs232_drv_module_set_servo(0);
 		usleep(10000);
 		const int ret = dssp_rs232_drv_module_set_parameter(request->num, request->data);
 		usleep(10000);
-		// 모터 에러로 멈춰 둔 상태면 파라미터를 바꿨다고 서보를 다시 켜지 않는다
-		if(!IsFaultLatched()) dssp_rs232_drv_module_set_servo(1);
+		// 서보를 켜면 안 되는 상태(모터 에러 정지, 서보 스위치 OFF, 서보 OFF 요청 등)면 파라미터만 쓰고 꺼 둔다
+		RestoreServoAfterToggle("param_write_cmd");
 		usleep(10000);
 		response->command_result = (ret == 0);
 		return true;
 	}
 
+	// 웹 API 는 보드 위치 제어 이동(linear_move_cmd)을 멈출 때 mode 0(속도 모드)을 보낸다 (board-position-move.ts).
+	// 그래서 위치 모드에서 속도 모드로 돌아가는 요청은 받는다: 위치 이동 중 바퀴가 도는 것은 이 드라이버의 속도 명령과 무관하다
 	bool Movemode_Change_Command(const std::shared_ptr<interfaces::srv::SetMoveMode::Request> request, const std::shared_ptr<interfaces::srv::SetMoveMode::Response> response)
 	{
-		int ret = 0;
-		if(request->mode == 1) // Position Mode
-		{			
-			bPosition_mode_flag = true;
-			dssp_rs232_drv_module_set_servo(0);
-			usleep(10000);
-			ret = dssp_rs232_drv_module_set_positionmode();
-		}
-		else // Velocity Mode
+		const bool to_position_mode = (request->mode == 1);
+		response->command_result = false;
+		if(RefuseServoToggle("mode_change_cmd", !bPosition_mode_flag)) return true;
+		const char * blocked = ServoBlockedReason();
+		if(to_position_mode && blocked != nullptr)
 		{
-			bPosition_mode_flag = false;
-			dssp_rs232_drv_module_set_servo(0);
-			usleep(10000);
-			ret = dssp_rs232_drv_module_set_velocitymode();
+			// 위치 모드는 서보가 켜져야 쓸 수 있다
+			RCLCPP_WARN(this->get_logger(), "mode_change_cmd 거부: 위치 모드로 바꾸려면 서보를 켤 수 있어야 합니다 (%s)", blocked);
+			return true;
 		}
+		bPosition_mode_flag = to_position_mode;
+		dssp_rs232_drv_module_set_servo(0);
 		usleep(10000);
-		if(!IsFaultLatched()) dssp_rs232_drv_module_set_servo(1);
+		const int ret = to_position_mode ? dssp_rs232_drv_module_set_positionmode() : dssp_rs232_drv_module_set_velocitymode();
+		usleep(10000);
+		RestoreServoAfterToggle("mode_change_cmd");
 		usleep(10000);
 		response->command_result = (ret == 0);
 		return true;
@@ -972,36 +1106,11 @@ private:
 
 	bool Servo_Command(const std::shared_ptr<interfaces::srv::Servo::Request> request, const std::shared_ptr<interfaces::srv::Servo::Response> response)
 	{
-		int ret = 0;
-		if(request->data == 1)
-		{
-			ClearFaultLatch();
-			bPosition_mode_flag = false;
-			dssp_rs232_drv_module_set_velocitymode();
-			usleep(10000);
-			ret = dssp_rs232_drv_module_set_servo(1);
-		}
-		else
-		{
-			ret = dssp_rs232_drv_module_set_servo(0);
-		}
+		const int ret = (request->data == 1) ? EnergizeServoOnRequest(false) : ReleaseServoOnRequest();
 		response->command_result = (ret == 0);
 		return true;
 	}
 };
-
-// 보드 초기화. 펌웨어를 새로 올린 보드는 속도 모드가 아닌 상태로 부팅해 velocity2 를 FLAG_FAIL(02 32 03)로 거부하므로 서보 ON 전에 모드를 명시한다
-static void InitDriveBoard()
-{
-	dssp_rs232_drv_module_set_drive_err_reset();
-	usleep(10000);
-	dssp_rs232_drv_module_set_parameter(6, m_old_accel_data);
-	usleep(10000);
-	dssp_rs232_drv_module_set_velocitymode();
-	usleep(10000);
-	dssp_rs232_drv_module_set_servo(1);
-	usleep(10000);
-}
 
 // EKF(ekf_m.yaml)가 바퀴와 IMU 의 회전 속도를 섞을 때 쓰는 공분산.
 // 실측(2026-11-17 자동 탐사 5분, 누적 회전 2000°)에서 주행 중 바퀴 회전은 SLAM 대비 RMS 3.8° 로 정확했고,
@@ -1064,9 +1173,177 @@ struct StopMotorsOnExit
 	}
 };
 
-// 연속으로 이만큼 읽기에 실패하면(30Hz 기준 약 0.5초) 보드가 끊긴 것으로 보고 포트를 다시 연다
+// 연속으로 이만큼 읽기에 실패하면 보드가 끊긴 것으로 보고 포트를 다시 연다.
+// 읽기가 바로 실패하면(USB 분리) 30Hz 로 약 0.5초, 보드가 꺼져 읽기마다 0.2초를 기다리면 약 3.5초
 constexpr int kDisconnectedReadFailures = 15;
 constexpr double kReconnectIntervalSec = 2.0;
+
+// 구동보드 연결 상태
+struct DriveBoardLink
+{
+	int consecutive_read_failures = 0;
+	bool disconnected = false;
+	// 보드 초기화(InitDriveBoard)를 다시 해야 한다: 시작할 때 보드가 답하지 않았거나, 끊겼다 돌아왔거나, 보드가 다시 켜졌다
+	bool init_pending = false;
+	std::chrono::steady_clock::time_point last_reconnect_attempt = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point last_init_attempt = std::chrono::steady_clock::now();
+};
+
+static void PublishBoardState(TETRAWheelDriver & node)
+{
+	std_msgs::msg::Int32 emg_state;
+	emg_state.data = m_emg_state;
+	node.emg_publisher->publish(emg_state);
+
+	std_msgs::msg::Int32 bumper_data;
+	bumper_data.data = m_bumper_data;
+	node.bumper_publisher->publish(bumper_data);
+
+	std_msgs::msg::Int32 left_error_code;
+	std_msgs::msg::Int32 right_error_code;
+	left_error_code.data = m_left_error_code;
+	right_error_code.data = m_right_error_code;
+	node.left_error_code_publisher->publish(left_error_code);
+	node.right_error_code_publisher->publish(right_error_code);
+}
+
+// 오도메트리를 읽은 주기. 끊김에서 돌아왔거나 보드가 다시 켜졌으면 오도메트리 기준을 새로 잡고 보드를 다시 초기화한다.
+// 예전에는 포트를 다시 연 순간에만 초기화해서, 그때 보드가 꺼져 있었으면 나중에 켜져도 서보·속도 모드가 설정되지 않았다
+static void OnBoardAnswered(TETRAWheelDriver & node, DriveBoardLink & link, const odom_scale::Pose2D & board_pose)
+{
+	bool restart_odometry = false;
+	if(link.disconnected)
+	{
+		RCLCPP_INFO(node.get_logger(), "구동보드 통신이 복구되었습니다. 보드를 다시 초기화합니다");
+		link.init_pending = true;
+		restart_odometry = true;
+	}
+	link.consecutive_read_failures = 0;
+	link.disconnected = false;
+	if(node.DetectBoardRestart(board_pose))
+	{
+		link.init_pending = true;
+		restart_odometry = true;
+	}
+	if(restart_odometry) node.RestartOdometryBaseline();
+
+	if(!link.init_pending || TETRAWheelDriver::SecondsSince(link.last_init_attempt) < kReconnectIntervalSec) return;
+	link.last_init_attempt = std::chrono::steady_clock::now();
+	link.init_pending = !node.InitDriveBoard();
+}
+
+// 오도메트리를 못 읽은 주기. 이어지면 끊김으로 보고 포트를 다시 연다 (초기화는 보드가 다시 답할 때 OnBoardAnswered 가 한다)
+static void OnBoardReadFailed(TETRAWheelDriver & node, DriveBoardLink & link)
+{
+	if(++link.consecutive_read_failures < kDisconnectedReadFailures) return;
+	if(!link.disconnected)
+	{
+		RCLCPP_ERROR(node.get_logger(), "구동보드 응답이 없습니다 (%s). 오도메트리 발행을 멈추고 포트를 다시 엽니다", port);
+		link.disconnected = true;
+	}
+	if(TETRAWheelDriver::SecondsSince(link.last_reconnect_attempt) < kReconnectIntervalSec) return;
+	link.last_reconnect_attempt = std::chrono::steady_clock::now();
+	// USB 를 뺐다 꽂으면 예전 fd 로는 계속 실패하므로 포트를 새로 연다
+	dssp_rs232_drv_module_create(port, 200);
+}
+
+// 바퀴 명령을 보내고 범퍼·비상정지·에러 상태를 읽은 뒤, 그에 따라 범퍼 정지와 서보를 처리한다
+static void DriveAndFollowBoardState(TETRAWheelDriver & node)
+{
+	bool state_read = false;
+	if(node.IsServoReleasedByEmergencyStop())
+	{
+		// 서보를 푼 동안에는 주행 명령을 보내지 않는다 (보드가 거부하고, 구형 보드는 그 응답을 기다리느라 루프가 느려진다).
+		// 버튼 상태만 계속 읽는다
+		control_linear = 0.0;
+		control_angular = 0.0;
+		state_read = (dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code) == 0);
+	}
+	else if(!bPosition_mode_flag)
+	{
+		// 보드가 답하지 않았으면 나머지 명령도 0.2초씩 기다리기만 하므로 이번 주기는 여기서 끝낸다
+		if(!node.SetMoveCommand(control_linear, control_angular)) return;
+		state_read = (dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code) == 0);
+	}
+	// 'AA' 를 못 읽은 주기의 bumper_data 는 velocity2 응답 값이라 범퍼 판단에 쓰지 않는다
+	if(state_read) node.UpdateBumperGuard();
+
+	node.UpdateEmergencyServoRelease();
+	// 비상정지로 서보를 푼 동안 에러를 리셋하고 서보를 다시 켜면 버튼을 누른 채로 모터에 힘이 들어간다
+	if(!node.IsServoReleasedByEmergencyStop()) node.HandleMotorErrors(m_left_error_code, m_right_error_code);
+	node.FollowServoSwitch();
+}
+
+// 오도메트리를 읽은 주기에만 부른다. 읽지 못한 주기에 예전 위치를 새 시각으로 내보내면 EKF 가 멈춰 있는 것으로 착각한다
+static void PublishOdometry(TETRAWheelDriver & node)
+{
+	if(first)
+	{
+		node.current_time = node.now();
+		node.last_time = node.current_time;
+		for(int i = 0; i < 3; i++) prev_coordinates[i] = coordinates[i];
+		first = false;
+	}
+	else 
+	{
+		node.current_time = node.now();
+		dt = (node.current_time - node.last_time).seconds();
+		if(dt > 0.0001)
+		{
+			// twist 는 child_frame_id(base_footprint) 기준이어야 한다. odom 좌표 변화량을 로봇 기준으로 돌린다.
+			// 예전에는 odom 기준 dx/dt, dy/dt 를 그대로 넣어 로봇이 90° 방향일 때 EKF 가 옆으로 가는 것으로 받았다
+			const double dx = coordinates[0] - prev_coordinates[0];
+			const double dy = coordinates[1] - prev_coordinates[1];
+			// 각도가 359.9° → 0° 로 넘어갈 때 한 주기 각속도가 튀지 않도록 차이를 -π~π 로 맞춘다
+			const double dtheta = NormalizeAngle(coordinates[2] - prev_coordinates[2]);
+			const double heading = coordinates[2];
+			velocity[0] = (std::cos(heading) * dx + std::sin(heading) * dy) / dt;
+			velocity[1] = (-std::sin(heading) * dx + std::cos(heading) * dy) / dt;
+			velocity[2] = dtheta / dt;
+			for(int i = 0; i < 3; i++) prev_coordinates[i] = coordinates[i];
+		}
+
+		tf2::Quaternion q;
+		q.setRPY(0.0, 0.0, coordinates[2]);
+
+		if(!m_bEKF_option)
+		{
+			geometry_msgs::msg::TransformStamped odom_trans;
+			odom_trans.header.stamp = node.current_time;
+			odom_trans.header.frame_id = "odom";
+			odom_trans.child_frame_id = "base_footprint";
+			odom_trans.transform.translation.x = coordinates[0];
+			odom_trans.transform.translation.y = coordinates[1];
+			odom_trans.transform.translation.z = 0.0;
+			odom_trans.transform.rotation.x = q.x();
+			odom_trans.transform.rotation.y = q.y();
+			odom_trans.transform.rotation.z = q.z();
+			odom_trans.transform.rotation.w = q.w();
+			node.tf_broadcaster_->sendTransform(odom_trans);
+		}
+	
+		nav_msgs::msg::Odometry odom;
+		odom.header.stamp = node.current_time;
+		odom.header.frame_id = "odom";
+		odom.child_frame_id = "base_footprint";
+		odom.pose.pose.position.x = coordinates[0];
+		odom.pose.pose.position.y = coordinates[1];
+		odom.pose.pose.position.z = 0.0;
+		odom.pose.pose.orientation.x = q.x();
+		odom.pose.pose.orientation.y = q.y();
+		odom.pose.pose.orientation.z = q.z();
+		odom.pose.pose.orientation.w = q.w();
+		odom.twist.twist.linear.x = velocity[0];
+		odom.twist.twist.linear.y = velocity[1];
+		odom.twist.twist.linear.z = 0.0;
+		odom.twist.twist.angular.z = velocity[2];
+		FillOdometryCovariance(odom);
+		node.odom_publisher->publish(odom);
+
+		node.last_time = node.current_time;
+	}
+
+}
 
 int main(int argc, char * argv[])
 {
@@ -1091,13 +1368,12 @@ int main(int argc, char * argv[])
 	}
 
 	StopMotorsOnExit stop_motors_on_exit;
-	InitDriveBoard();
+	DriveBoardLink link;
+	link.init_pending = !node->InitDriveBoard();
+	if(link.init_pending) RCLCPP_WARN(node->get_logger(), "구동보드가 응답하지 않습니다. 응답하면 초기화합니다");
 	dssp_rs232_drv_module_reset_odometry();
 	usleep(10000);
 	rclcpp::WallRate loop_rate(30);
-	int consecutive_read_failures = 0;
-	bool board_disconnected = false;
-	auto last_reconnect_attempt = std::chrono::steady_clock::now();
 
 	printf("======================================\n");
 	printf(" TETRA Wheel Driver Node Started (%s)\n", port);
@@ -1110,214 +1386,30 @@ int main(int argc, char * argv[])
 		{
 			rclcpp::spin_some(node);
 			node->StopIfVelocityCommandStale();
+			node->UpdateControlCommand();
+			PublishBoardState(*node);
 
-			// 조이스틱 버튼 누적값이 끝없이 커지지 않게 한다 (출력은 /3 해서 쓴다)
-			bt_linear = std::clamp(bt_linear, -3.0 * node->m_dMaxLinearVelocity, 3.0 * node->m_dMaxLinearVelocity);
-			bt_angular = std::clamp(bt_angular, -3.0 * node->m_dMaxAngularVelocity, 3.0 * node->m_dMaxAngularVelocity);
-			input_linear = node->ClampLinear(linear);
-			input_angular = node->ClampAngular(angular);
-
-			if(input_linear == 0.0)
-			{
-				if(input_linear < control_linear)
-				{
-					control_linear = max(input_linear, control_linear - 0.05);
-				}
-				else if(input_linear > control_linear)
-				{
-					control_linear = min(input_linear, control_linear + 0.05);
-				}
-				else
-				{
-					control_linear = input_linear;
-				}
-			}
-			else
-			{
-				if(input_linear < control_linear)
-				{
-					control_linear = max(input_linear, control_linear - 0.01);
-					if(control_linear > 0)
-					{
-						control_linear = max(input_linear, control_linear - 0.05);
-					}
-				}
-				else if(input_linear > control_linear)
-				{
-					control_linear = min(input_linear, control_linear + 0.05);
-				}
-				else
-				{
-					control_linear = input_linear;
-				}
-			}
-			control_angular = input_angular;
-
-			// EMG Check Loop
-			std_msgs::msg::Int32 emg_state;
-			emg_state.data = m_emg_state;
-			node->emg_publisher->publish(emg_state);
-
-			// Bumper Check Loop
-			std_msgs::msg::Int32 bumper_data;
-			bumper_data.data = m_bumper_data;
-			node->bumper_publisher->publish(bumper_data);
-		
-			// Error Code Check Loop
-			std_msgs::msg::Int32 left_error_code;
-			std_msgs::msg::Int32 right_error_code;
-			left_error_code.data = m_left_error_code;
-			right_error_code.data = m_right_error_code;
-			node->left_error_code_publisher->publish(left_error_code);
-			node->right_error_code_publisher->publish(right_error_code);
-
-			// Odometry calculation
-			const bool odometry_ok = (dssp_rs232_drv_module_read_odometry(&m_dX_pos, &m_dY_pos, &m_dTheta) == 0);
-			if(odometry_ok)
-			{
-				if(board_disconnected) RCLCPP_INFO(node->get_logger(), "구동보드 통신이 복구되었습니다");
-				consecutive_read_failures = 0;
-				board_disconnected = false;
-			}
-			else if(++consecutive_read_failures >= kDisconnectedReadFailures)
-			{
-				if(!board_disconnected)
-				{
-					RCLCPP_ERROR(node->get_logger(), "구동보드 응답이 없습니다 (%s). 오도메트리 발행을 멈추고 포트를 다시 엽니다", port);
-					board_disconnected = true;
-				}
-				// USB 를 뺐다 꽂으면 예전 fd 로는 계속 실패하므로 포트를 새로 연다
-				if(std::chrono::duration<double>(std::chrono::steady_clock::now() - last_reconnect_attempt).count() >= kReconnectIntervalSec)
-				{
-					last_reconnect_attempt = std::chrono::steady_clock::now();
-					if(dssp_rs232_drv_module_create(port, 200) == 0)
-					{
-						InitDriveBoard();
-						// 보드가 다시 켜졌다면 오도메트리가 0 부터 다시 시작하므로 속도 계산 기준을 새로 잡는다
-						first = true;
-						odom_scale_restart = true;
-					}
-				}
-			}
+			const int odometry_ret = dssp_rs232_drv_module_read_odometry(&m_dX_pos, &m_dY_pos, &m_dTheta);
+			const bool odometry_ok = (odometry_ret == 0);
 			coordinates[0] = (m_dX_pos / 1000.0);
 			coordinates[1] = (m_dY_pos / 1000.0);
 			coordinates[2] = m_dTheta * (M_PI / 1800.0);
-			if(odometry_ok) node->ApplyOdomScale(coordinates);
-
-			if(node->IsServoReleasedByEmergencyStop())
+			if(odometry_ok)
 			{
-				// 서보를 푼 동안에는 주행 명령을 보내지 않는다 (보드가 거부하고, 구형 보드는 그 응답을 기다리느라 루프가 느려진다).
-				// 버튼 상태만 계속 읽는다
-				control_linear = 0.0;
-				control_angular = 0.0;
-				dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code);
-			}
-			else if(!bPosition_mode_flag)
-			{
-				node->SetMoveCommand(control_linear, control_angular);
-				dssp_rs232_drv_module_read_bumper_emg(&m_bumper_data, &m_emg_state, &m_left_error_code, &m_right_error_code);
-			}
-
-			node->UpdateEmergencyServoRelease();
-			// 비상정지로 서보를 푼 동안 에러를 리셋하고 서보를 다시 켜면 버튼을 누른 채로 모터에 힘이 들어간다
-			if(!node->IsServoReleasedByEmergencyStop()) node->HandleMotorErrors(m_left_error_code, m_right_error_code);
-
-			if(node->IsServoReleasedByEmergencyStop())
-			{
-				// 서보 버튼 처리는 비상정지가 풀린 뒤로 미룬다
-			}
-			else if(IsServoEnabled(m_bumper_data)) 
-			{
-				if(m_bflag_bumper)
-				{
-					printf("!! SERVO ON !! \n");
-					dssp_rs232_drv_module_set_servo(1);
-					m_bflag_bumper = false;
-				}
+				OnBoardAnswered(*node, link, odom_scale::Pose2D{coordinates[0], coordinates[1], coordinates[2]});
+				node->ApplyOdomScale(coordinates);
 			}
 			else
 			{
-				if(!m_bflag_bumper)
-				{
-					printf("!! SERVO OFF !! \n");
-					dssp_rs232_drv_module_set_servo(0);
-					usleep(1000);
-					dssp_rs232_drv_module_set_drive_err_reset();
-					usleep(1000);
-					m_bflag_bumper = true;
-				}
+				OnBoardReadFailed(*node, link);
 			}
 
-			if(!odometry_ok)
-			{
-				// 읽지 못한 주기에 예전 위치를 새 시각으로 내보내면 EKF 가 멈춰 있는 것으로 착각한다
-			}
-			else if(first) 
-			{
-				node->current_time = node->now();
-				node->last_time = node->current_time;
-				for(int i = 0; i < 3; i++) prev_coordinates[i] = coordinates[i];
-				first = false;
-			}
-			else 
-			{
-				node->current_time = node->now();
-				dt = (node->current_time - node->last_time).seconds();
-				if(dt > 0.0001)
-				{
-					// twist 는 child_frame_id(base_footprint) 기준이어야 한다. odom 좌표 변화량을 로봇 기준으로 돌린다.
-					// 예전에는 odom 기준 dx/dt, dy/dt 를 그대로 넣어 로봇이 90° 방향일 때 EKF 가 옆으로 가는 것으로 받았다
-					const double dx = coordinates[0] - prev_coordinates[0];
-					const double dy = coordinates[1] - prev_coordinates[1];
-					// 각도가 359.9° → 0° 로 넘어갈 때 한 주기 각속도가 튀지 않도록 차이를 -π~π 로 맞춘다
-					const double dtheta = NormalizeAngle(coordinates[2] - prev_coordinates[2]);
-					const double heading = coordinates[2];
-					velocity[0] = (std::cos(heading) * dx + std::sin(heading) * dy) / dt;
-					velocity[1] = (-std::sin(heading) * dx + std::cos(heading) * dy) / dt;
-					velocity[2] = dtheta / dt;
-					for(int i = 0; i < 3; i++) prev_coordinates[i] = coordinates[i];
-				}
+			// 보드가 답하지 않은 주기(0.2초 타임아웃)는 나머지 읽기를 건너뛴다.
+			// 예전에는 꺼진 보드에 읽기마다 0.2초씩 4번 기다려 루프가 약 1Hz 로 떨어지고 spin·끊김 판정도 그만큼 늦었다
+			const bool board_silent = (odometry_ret == RS232_NO_REPLY || odometry_ret == -2);
+			if(!board_silent) DriveAndFollowBoardState(*node);
 
-				tf2::Quaternion q;
-				q.setRPY(0.0, 0.0, coordinates[2]);
-
-				if(!m_bEKF_option)
-				{
-					geometry_msgs::msg::TransformStamped odom_trans;
-					odom_trans.header.stamp = node->current_time;
-					odom_trans.header.frame_id = "odom";
-					odom_trans.child_frame_id = "base_footprint";
-					odom_trans.transform.translation.x = coordinates[0];
-					odom_trans.transform.translation.y = coordinates[1];
-					odom_trans.transform.translation.z = 0.0;
-					odom_trans.transform.rotation.x = q.x();
-					odom_trans.transform.rotation.y = q.y();
-					odom_trans.transform.rotation.z = q.z();
-					odom_trans.transform.rotation.w = q.w();
-					node->tf_broadcaster_->sendTransform(odom_trans);
-				}
-			
-				nav_msgs::msg::Odometry odom;
-				odom.header.stamp = node->current_time;
-				odom.header.frame_id = "odom";
-				odom.child_frame_id = "base_footprint";
-				odom.pose.pose.position.x = coordinates[0];
-				odom.pose.pose.position.y = coordinates[1];
-				odom.pose.pose.position.z = 0.0;
-				odom.pose.pose.orientation.x = q.x();
-				odom.pose.pose.orientation.y = q.y();
-				odom.pose.pose.orientation.z = q.z();
-				odom.pose.pose.orientation.w = q.w();
-				odom.twist.twist.linear.x = velocity[0];
-				odom.twist.twist.linear.y = velocity[1];
-				odom.twist.twist.linear.z = 0.0;
-				odom.twist.twist.angular.z = velocity[2];
-				FillOdometryCovariance(odom);
-				node->odom_publisher->publish(odom);
-
-				node->last_time = node->current_time;
-			}
-
+			if(odometry_ok) PublishOdometry(*node);
 			loop_rate.sleep();
 	    }
 	}

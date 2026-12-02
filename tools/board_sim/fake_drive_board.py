@@ -33,16 +33,34 @@ class FakeDriveBoard:
         # 구형 M 구동보드: velocity2 응답이 16바이트(속도 4바이트 없음)이고, 비상정지 동안 주행 명령을 FLAG_FAIL 로 거부한다
         self.legacy_frame = False
         self.emg = False
+        # 뒤쪽 서보 스위치 (bumper_data 0x02 = OFF). 서보가 실제로 켜졌는지(self.servo)와는 따로다
+        self.servo_switch_on = True
+        # 범퍼 비트: 0x01 앞, 0x08 뒤 ('AA' 응답의 [7] 하위 니블)
+        self.bumper = 0
+        # 속도 모드('CZ' 11). 펌웨어를 새로 올렸거나 다시 켜진 보드는 속도 모드가 아니라 BV 를 FLAG_FAIL 로 거부한다
+        self.velocity_mode = True
+        # STX 가 아닌 바이트를 쉬지 않고 보낸다 (배선 잡음, 잘못 붙은 장치)
+        self.noise = False
         self.log = []  # (time, command, payload)
         self.lock = threading.Lock()
         self._last = time.monotonic()
         self._stop = False
         threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._noise_loop, daemon=True).start()
 
     # --- helpers -------------------------------------------------------------
     def commands(self, name):
         with self.lock:
             return [(t, p) for t, c, p in self.log if c == name]
+
+    def reboot(self):
+        """순간 정전: 오도메트리가 0 으로, 서보가 꺼지고 속도 모드가 풀린 채 다시 켜진다"""
+        with self.lock:
+            self.x_mm = self.y_mm = 0.0
+            self.theta_rad = 0.0
+            self.servo = False
+            self.velocity_mode = False
+            self.left_mm_s = self.right_mm_s = 0
 
     def _integrate(self):
         now = time.monotonic()
@@ -66,6 +84,16 @@ class FakeDriveBoard:
         while len(data) < n:
             data += os.read(self.master, n - len(data))
         return data
+
+    def _noise_loop(self):
+        while not self._stop:
+            if not self.noise:
+                time.sleep(0.01)
+                continue
+            try:
+                os.write(self.master, b'A' * 64)
+            except OSError:
+                time.sleep(0.01)
 
     # --- protocol ------------------------------------------------------------
     def _run(self):
@@ -102,7 +130,7 @@ class FakeDriveBoard:
                 mag = int(abs(value)) & 0x7FFFFFFF
                 raw = mag | (0x80000000 if value < 0 else 0)
                 return raw.to_bytes(4, 'big')
-            if self.emg:
+            if self.emg or not self.velocity_mode:
                 self.left_mm_s = self.right_mm_s = 0
                 os.write(self.master, bytes([STX, 0x32, ETX, lrc([0x32, ETX])]))
                 return
@@ -114,12 +142,12 @@ class FakeDriveBoard:
             assert len(frame) == (16 if self.legacy_frame else 20)
             os.write(self.master, frame)
         elif cmd == 'AA':
-            # [3] left error, [5] right error, [6],[7] bumper nibbles (servo bit 0x02 = off), [8] emg
-            # 구형 M 에는 서보 버튼이 없어 이 비트가 늘 0 이다
-            servo_bit = 0x00 if self.servo or self.legacy_frame else 0x02
+            # [3] left error, [5] right error, [6],[7] bumper nibbles (servo switch bit 0x02 = off), [8] emg
+            # 구형 M 에는 서보 스위치가 없어 이 비트가 늘 0 이다
+            servo_bit = 0x00 if self.servo_switch_on or self.legacy_frame else 0x02
             left = ord('1') if self.emg else self.left_error
             right = ord('1') if self.emg else self.right_error
-            body = bytes([FLAG_OK, ord('0'), left, ord('0'), right, 0x00, servo_bit, 0x01 if self.emg else 0x00])
+            body = bytes([FLAG_OK, ord('0'), left, ord('0'), right, 0x00, servo_bit | self.bumper, 0x01 if self.emg else 0x00])
             self._send(body)
         elif cmd == 'AC' and payload == b'1':
             theta = int(round(math.degrees(self.theta_rad) * 10)) % 3600
@@ -134,6 +162,8 @@ class FakeDriveBoard:
         else:
             if cmd == 'DB':
                 self.servo = payload == b'11'
+            elif cmd == 'CZ':
+                self.velocity_mode = payload == b'11'
             elif cmd == 'CG':
                 self.left_error = ord('0') if self.left_error == ord('6') and not self.persistent_fault else self.left_error
             elif cmd == 'CX':

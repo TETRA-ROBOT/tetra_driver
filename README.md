@@ -96,10 +96,10 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 | 발행 | `/left_error_code`, `/right_error_code` | `std_msgs/Int32` | 모터 드라이버 에러 코드 |
 | 발행 | `/drive_board_incompatible` | `std_msgs/Bool` (latched) | velocity2 를 모르는 구형 보드 응답이 20번 이어지면 true |
 | 구독 | `/cmd_vel_nav2` | `geometry_msgs/Twist` | Nav2 최종 명령 (`cmd_vel_nav → velocity_smoother → collision_monitor`). 도킹도 이 토픽 |
-| 구독 | `/cmd_vel_manual` | `geometry_msgs/Twist` | 웹 조그·보정 도구 |
+| 구독 | `/cmd_vel_manual` | `geometry_msgs/Twist` | 웹 조그·보정 도구. 세 속도 명령 토픽은 **reliable** 로 받음 (best effort 로 보내는 노드는 연결되지 않음) |
 | 구독 | `/cmd_vel_nav` | `geometry_msgs/Twist` | **기본은 구독 안 함** (`use_raw_nav_cmd:=true` 일 때만) |
-| 구독 | `/servo_on` | `std_msgs/Int32` | 1 = 에러 해제 후 서보 ON, 2 = 서보 OFF |
-| 구독 | `/power_status` | `std_msgs/Int32` | -10 이면 서보 OFF (전원 보드 끊김) |
+| 구독 | `/servo_on` | `std_msgs/Int32` | 1 = 에러 해제 후 서보 ON, 2 = 서보 OFF (1 이 올 때까지 드라이버가 스스로 켜지 않음) |
+| 구독 | `/power_status` | `std_msgs/Int32` | -10 이면 서보 OFF (전원 보드 끊김). 0 이상이 다시 올 때까지 드라이버가 서보를 켜지 않음 |
 | 구독 | `/pose_reset`, `/accel_vel`, `/joy` | | 오도메트리 리셋(1), 가속 파라미터, 조이스틱 |
 | 서비스 | `param_read_cmd`, `param_write_cmd` | `interfaces/srv/ParameterRead`·`ParameterWrite` | 구동 보드 파라미터 |
 | 서비스 | `mode_change_cmd`, `linear_move_cmd`, `angular_move_cmd` | `SetMoveMode`, `LinearPositionMove`, `AngularPositionMove` | 위치 모드 이동 |
@@ -111,10 +111,12 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 |---|---|---|
 | `port` | `/dev/ttyS0` | 구동 보드 포트 (열 때 TIOCEXCL 로 잠금) |
 | `robot_model` | `m` | 바퀴 반지름·간격 선택 (`m`, `h`, `edu`, `mh`, `s`, `sm`). **브링업에서 꼭 넘깁니다** |
-| `wheel_radius`, `wheel_distance`, `tread_width` | 0 | 0 보다 크면 모델 값 대신. 속도 명령 변환에만 쓰고 오도메트리에는 영향 없음 |
+| `wheel_radius`, `wheel_distance`, `tread_width` | 0 | 0 보다 크면 모델 값 대신. 효과가 있는 것은 `wheel_distance`(회전 명령을 좌우 바퀴로 나눌 때)뿐 — `wheel_radius` 는 약분되고 `tread_width` 는 안 씀. 오도메트리에는 영향 없음 |
 | `ekf_option` | false | true 면 odom→base_footprint TF 를 내지 않음 (예전 이름 `m_bEKF_option` 도 경고와 함께 읽음) |
 | `cmd_vel_timeout` | 0.5 | 이 시간(초) 동안 속도 명령이 없으면 정지. 0 이하면 끔 |
-| `max_linear_velocity`, `max_angular_velocity` | 2.0, 2.0 | 속도 상한 (m/s, rad/s) |
+| `max_linear_velocity`, `max_angular_velocity` | 2.0, 2.0 | 속도 상한 (m/s, rad/s). 조이스틱 배율 상한도 됨 |
+| `bumper_stop` | true | 진행 방향 범퍼가 눌리면 그쪽 명령을 0 으로 (반대 방향·제자리 회전은 됨). 풀린 뒤 0·반대 명령까지 유지. 실행 중 변경 가능 |
+| `joy_deadman_button` | -1 | 0 이상이면 그 버튼을 누르는 동안만 조이스틱으로 움직임. -1 = 끔 |
 | `use_raw_nav_cmd` | false | true 면 예전처럼 `cmd_vel_nav` 도 받음 (collision_monitor 를 우회하므로 권하지 않음) |
 | `emg_releases_servo` | false | 비상정지를 누르면 서보를 풀고, 풀리면 다시 켬. 서보 버튼이 없는 구형 M 용 |
 | `publish_odom_covariance` | false | `/odom` 에 공분산을 실음 (M 런치는 true, `ekf_m.yaml` 이 이 값에 맞춰져 있음) |
@@ -228,7 +230,9 @@ ros2 service call /tetra_power_driver/raw_command interfaces/srv/BoardRawCommand
 <details>
 <summary><code>/odom</code> 이 안 나오거나 "구동보드 응답이 없습니다"</summary>
 
-구동 보드를 연속 15번(약 0.5초) 읽지 못하면 `/odom` 발행을 멈추고 2초마다 포트를 다시 엽니다. 다시 붙으면 "구동보드 통신이 복구되었습니다" 가 찍힙니다.
+구동 보드를 연속 15번(읽기가 바로 실패하면 약 0.5초, 보드가 꺼져 타임아웃이면 약 3.5초) 읽지 못하면 `/odom` 발행을 멈추고 2초마다 포트를 다시 엽니다.
+다시 붙으면 "구동보드 통신이 복구되었습니다" 가 찍히고 보드를 다시 초기화합니다. 응답이 없는 동안 루프는 약 4Hz 로 돌고(타임아웃 뒤 나머지 읽기를 건너뜀),
+STX 없는 바이트가 계속 들어와도 한 프레임을 0.3초 넘게 기다리지 않습니다.
 케이블·보드 전원·`port` 파라미터를 확인하세요. 포트는 TIOCEXCL 로 잠그므로 **다른 프로세스(예: 시리얼 터미널)가 같은 포트를 열고 있으면 실패**합니다.
 </details>
 
@@ -244,6 +248,21 @@ ros2 service call /tetra_power_driver/raw_command interfaces/srv/BoardRawCommand
 
 velocity2 를 모르는 구형 펌웨어가 짧은 ACK(`02 32 03`)만 20번 이어 보내면 `/drive_board_incompatible` 이 true 가 됩니다.
 보드가 비상정지 중에 주행 명령을 FLAG_FAIL(`02 32 03`)로 거부하는 것은 세지 않습니다. 새로 플래시한 보드는 시작할 때 속도 모드로 넣으므로 다시 켜 보세요.
+</details>
+
+<details>
+<summary>범퍼가 풀렸는데도 / 비상정지를 풀었는데도 바퀴가 안 움직임</summary>
+
+의도한 동작입니다. 범퍼 정지(`bumper_stop`)는 범퍼가 풀린 뒤에도 0 이나 반대 방향 명령이 올 때까지, 비상정지는 풀린 뒤 0 속도 명령(또는 명령이 끊겨
+`cmd_vel_timeout`)이 올 때까지 주행 명령을 무시합니다. 조그에서 손을 한 번 떼거나 Nav2 목표를 취소했다 다시 주세요. 로그에 걸릴 때·풀릴 때 한 줄씩 남습니다.
+도킹에서 범퍼가 접점보다 먼저 눌려 905 로 끝나면 `ros2 param set /tetra_wheel_driver bumper_stop false` 로 끌 수 있습니다.
+</details>
+
+<details>
+<summary>재연결·보드 재시작 뒤 서보가 안 켜짐</summary>
+
+드라이버는 모터 에러 정지, 비상정지로 푼 서보, 전원 보드 끊김, 서보 OFF 요청(`servo_on` 2, `servo_cmd` 0, 웹 비상정지), 서보 스위치 OFF 중 하나라도 있으면
+스스로 서보를 켜지 않습니다. 로그 "서보를 켜지 않습니다: …" 에 이유가 나옵니다. 원인을 없앤 뒤 웹 서보 버튼(`servo_on` 1)으로 켜세요.
 </details>
 
 <details>

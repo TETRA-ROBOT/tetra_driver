@@ -28,12 +28,15 @@
 
 ## AI 에이전트 주의사항
 1. **시리얼 포트**: 코드 기본값은 `/dev/ttyS0` (휠), `/dev/ttyS1` (전원)입니다 (`port` 파라미터). 포트는 열 때 잠가(TIOCEXCL) root 가 아닌 다른 프로세스가 같은 포트를 열지 못하게 합니다.
+   닫을 때는 `close_port` 로 잠금을 먼저 풉니다 (같은 장치를 다른 fd 가 열고 있으면 잠금이 남아 재연결이 EBUSY 로 실패했다. 가상 보드 pty 에서 재현).
 2. **단위 표준**:
    - 선속도: `m/s`, 각속도: `rad/s`
    - 배터리: 퍼센트(`%`, 0~100)
    - 전압: `V`, 전류: `A`
 3. **`tetra_wheel_driver/src/legacy_archive/`, `tetra_power_driver/src/legacy_archive/`는 빌드(CMakeLists)에서 쓰지 않습니다.** 예전 모델별 코드 참고용이니 수정 대상이 아닙니다.
 4. **시리얼 코드는 `tetra_serial` 에만 있습니다.** 응답 읽기 함수는 모두 버퍼 크기를 받습니다 (`get_response(fd, buf, sizeof(buf))`). 보내기는 `send_packet` 으로 하세요 (이전 응답을 비우고 끝까지 보냄).
+   한 프레임은 300ms 기한 안에서만 기다립니다 (STX 없는 바이트가 계속 들어와도 루프가 멈추지 않게). 응답이 없으면 `RS232_NO_REPLY`(-3)를 돌려주고,
+   바퀴 드라이버는 그 주기의 나머지 읽기를 건너뜁니다. STX 를 기다리는 반복을 새로 만들지 말고 `get_response_raw` 등을 쓰세요.
 5. **실패를 성공으로 보고하지 않습니다.** 서비스의 `command_result` 는 보드 응답 결과이고, 읽기에 실패하면 값을 해석하지 않습니다. 포트 fd 는 -1 이 "없음"입니다 (0 이 아님).
 6. **안전 동작**(모터 에러 재시도 제한, 통신 끊김 시 정지·재연결, 종료 시 0 속도 → 서보 OFF)은 각 패키지 README 의 "안전 동작"/"통신 오류 처리"를 보세요. 바꾸면 아래 가상 보드 테스트로 확인합니다.
 7. **하드웨어 없이 확인**: `tools/board_sim/` 의 가상 구동·전원 보드에 실제 노드를 붙여 시나리오를 돌립니다 (`tools/board_sim/README.md`).
@@ -59,4 +62,19 @@
     (0.8~1.2, 기본 1)을 곱해 다시 적분해 `/odom` 으로 낸다 (`tetra_wheel_driver/src/odom_scale.hpp`, 테스트 `test/test_odom_scale.cpp`).
     배율 1 이면 보드 값을 그대로 낸다 (단, 한 번이라도 다른 배율로 적분했으면 1 로 돌아와도 이동량을 이어 더해 위치가 튀지 않는다. 보드 리셋 때 다시 맞춘다). 파라미터를 바꾸면 바로 쓰고 `~/.config/tetra/wheel_odom_scale.txt`(`odom_scale_file`)에 남긴다.
     값은 관리자 화면 "바퀴 오도메트리 보정"(tetra_util/tetra_odom_calibration)이 잰다. 보드 파라미터(바퀴 지름·간격으로 보이는 P4·P5)는 뜻을 적은 문서가 없어 건드리지 않는다.
-    `wheel_radius`·`wheel_distance` 파라미터는 속도 명령 변환에만 쓰이고 오도메트리에는 영향이 없다.
+    `wheel_radius`·`wheel_distance`·`tread_width` 파라미터는 오도메트리에 영향이 없다. 속도 명령 변환에서도 `wheel_radius` 는 계산에서 약분되고
+    (`SetMoveCommand`: 속도 → rpm → 다시 mm/s) `tread_width` 는 쓰지 않아, 실제로 효과가 있는 것은 `wheel_distance`(회전 명령을 좌우 바퀴로 나눔)뿐이다.
+15. **바퀴 명령 안전 장치** (`tetra_wheel_driver/src/motion_guard.hpp`, 테스트 `test/test_motion_guard.cpp`, `tools/board_sim/test_wheel_driver_safety.py`):
+    - `bumper_stop`(기본 true, 실행 중 변경 가능): `bumper_data` 0x01 앞·0x08 뒤 범퍼가 눌리면 그쪽으로 가는 명령을 0 으로(회전까지), 풀린 뒤에도 0·반대 명령까지 유지.
+      0x02 는 서보 스위치 OFF 비트라 범퍼로 보지 않는다. 범퍼 판단은 'AA' 를 읽은 주기에만 한다 (velocity2 응답의 같은 자리 바이트는 뜻이 확인되지 않았다).
+      도킹은 범퍼와 충전 접점이 거의 같이 닿아(EDU 실측) 범퍼가 먼저 눌리면 밀기를 멈춘다 — 실기에서 도킹을 꼭 확인할 것.
+    - 비상정지(버튼·모터 에러 '1') 동안 보낼 값 0, 풀린 뒤 받은 명령이 0 이 될 때까지 유지 (`EmergencyHold`).
+    - 조이스틱(`JoystickMapper`): 버튼 배치는 예전 Logitech DirectInput 기준(9 켜기, 8 끄기, 축 1·2 스틱, 축 5·4 십자키). 십자키는 순간 동작, 배율 버튼은 누를 때 한 번,
+      배율 상한은 `max_*_velocity`. 중립이면 다른 명령을 덮지 않고 움직이던 중이면 0 을 한 번. `joy_deadman_button`(기본 -1 끔).
+    - 드라이버가 스스로 서보를 켜는 곳(보드 초기화·재연결·보드 재시작, 에러 리셋, 서보 스위치 ON, 파라미터 쓰기·모드 변경 뒤)은 모두 `ServoBlockedReason()` 을 본다:
+      모터 에러 정지, 비상정지로 푼 서보, 전원 보드 끊김(-10), 서보 OFF 요청(`servo_on` 2·`servo_cmd` 0·웹 비상정지, `servo_on` 1·`servo_cmd` 1 로만 풀림), 서보 스위치 OFF.
+      운영자의 서보 ON 은 이것과 무관하게 따른다. 새로 서보를 켜는 코드를 넣으면 이 함수를 거칠 것.
+    - 보드 초기화는 보드가 답할 때 한다 (시작 때 무응답, 끊겼다 복구, 오도메트리가 한 주기에 원점으로 돌아오는 순간 정전). `pose_reset` 과 함께 오도메트리 기준을 새로 잡는다.
+    - 속도 명령 토픽(`cmd_vel_nav2`, `cmd_vel_manual`, `cmd_vel_nav`)은 reliable 로 받는다. 보내는 쪽이 모두 reliable 인지 2026-12-02 에 확인했다
+      (collision_monitor·docking_server 는 실측, 웹 API 는 rclnodejs 기본 QoS, tetra_docking QoS(1), 보정 노드). best effort 로 보내는 노드를 붙이면 연결되지 않는다.
+      깊이는 1 이다: spin_some 은 주기마다 토픽당 메시지 하나만 꺼내, 깊이가 크면 30Hz 보다 빨리 보내는 쪽(도킹 서버 50Hz)의 지난 명령이 쌓여 정지가 늦는다.
