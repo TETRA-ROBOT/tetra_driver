@@ -40,7 +40,7 @@ int power_init(const char *device, int time_out)
 
 void power_deinit(int fd)
 {
-	if(fd >= 0) close(fd);
+	close_port(fd);
 }
 
 int power_set_light(int fd, int id, int brightness)
@@ -520,29 +520,19 @@ int  power_adc_read(int fd, int *iADB_0, int *iADB_1, int *iADB_2, int *iADB_3,
 
 /* 버전 응답은 길이 필드 없이 STX + ASCII 8글자(보드 종류, 연도 2, 월 2, 일 2, 버전) + ETX + LRC 로 온다 (예: "22512300").
  * 예전에는 get_response2 가 앞 두 글자를 길이로 해석해 "512300" 만 남았다. 각 글자를 숫자 한 자리씩 돌려준다. */
-/* VR 응답 한 프레임: STX + ASCII 8글자(보드 종류, 연도 2, 월 2, 일 2, 버전) + ETX + LRC */
+/* VR 응답 한 프레임: STX + ASCII 8글자(보드 종류, 연도 2, 월 2, 일 2, 버전) + ETX + LRC.
+ * FLAG 가 없어 get_response_raw 로 읽고 LRC 를 직접 본다. 예전에는 STX 를 기다리는 반복을 따로 두어 잡음이 계속 들어오면 끝나지 않았다 */
 static int read_version_frame(int fd, int digits[POWER_VERSION_DIGITS])
 {
 	unsigned char packet_buf[32] = {0};
-	unsigned char received = 0;
-	unsigned char lrc = 0;
-	int length = 0;
+	int length = get_response_raw(fd, packet_buf, sizeof(packet_buf));
 
-	do {
-		if(read(fd, &received, 1) <= 0) return -3;
-	} while(received != STX);
-
-	while(length < (int)sizeof(packet_buf) - 1) {
-		if(read(fd, &packet_buf[length], 1) <= 0) return -3;
-		if(packet_buf[length] == ETX) break;
-		length++;
-	}
-	if(read(fd, &lrc, 1) <= 0) return -3;
-	if(lrc != make_lrc(packet_buf, length + 1)) return -4;
-	if(length != POWER_VERSION_DIGITS) return -5;
+	if(length < 0) return -3;
+	if(packet_buf[length - 1] != make_lrc(&packet_buf[1], length - 2)) return -4;
+	if(length - 3 != POWER_VERSION_DIGITS) return -5;
 
 	for(int i = 0; i < POWER_VERSION_DIGITS; i++) {
-		digits[i] = packet_buf[i] - '0';
+		digits[i] = packet_buf[1 + i] - '0';
 	}
 	return 0;
 }

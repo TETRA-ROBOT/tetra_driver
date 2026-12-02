@@ -1,7 +1,12 @@
 #include <gtest/gtest.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <functional>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -28,6 +33,43 @@ std::vector<unsigned char> AsciiFrame(unsigned char flag, const char * payload)
   frame.push_back(ETX);
   frame.push_back(make_lrc(&frame[1], static_cast<int>(frame.size()) - 1));
   return frame;
+}
+
+// STX 가 아닌 바이트를 멈추지 않고 보내는 장치 (잡음, 잘못 붙은 장치). 소멸할 때 멈춘다
+class NoiseSource
+{
+public:
+  NoiseSource()
+  {
+    EXPECT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds_), 0);
+    writer_ = std::thread([this]() {
+        const unsigned char noise[64] = {'A'};
+        while (!stop_) {
+          if (send(fds_[1], noise, sizeof(noise), MSG_NOSIGNAL) < 0) {break;}
+        }
+      });
+  }
+  ~NoiseSource()
+  {
+    stop_ = true;
+    shutdown(fds_[0], SHUT_RDWR);
+    writer_.join();
+    close(fds_[0]);
+    close(fds_[1]);
+  }
+  int fd() const {return fds_[0];}
+
+private:
+  int fds_[2] = {-1, -1};
+  std::atomic<bool> stop_{false};
+  std::thread writer_;
+};
+
+double SecondsToRead(const std::function<int()> & read_once, int & result)
+{
+  const auto start = std::chrono::steady_clock::now();
+  result = read_once();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
 }  // namespace
@@ -134,4 +176,41 @@ TEST(SendPacket, WritesWholePacket)
   EXPECT_EQ(std::memcmp(got, packet, sizeof(packet)), 0);
   close(fds[0]);
   close(fds[1]);
+}
+
+// 예전에는 STX 를 기다리는 반복에 끝이 없어 잡음이 계속 들어오면 드라이버 루프가 영원히 멈췄다
+TEST(FrameDeadline, NoiseWithoutStxGivesUpWithinDeadline)
+{
+  unsigned char buf[32];
+  NoiseSource noise;
+  int result = 0;
+  double seconds = SecondsToRead([&]() {return get_response(noise.fd(), buf, sizeof(buf));}, result);
+  EXPECT_EQ(result, RS232_NO_REPLY);
+  EXPECT_LT(seconds, 0.6);
+
+  seconds = SecondsToRead([&]() {return get_response_fixed(noise.fd(), buf, sizeof(buf), 20);}, result);
+  EXPECT_EQ(result, RS232_NO_REPLY);
+  EXPECT_LT(seconds, 0.6);
+
+  seconds = SecondsToRead([&]() {return get_response_length_prefixed(noise.fd(), buf, sizeof(buf));}, result);
+  EXPECT_EQ(result, -10);
+  EXPECT_LT(seconds, 0.6);
+}
+
+TEST(FrameDeadline, SilentPortIsNoReply)
+{
+  unsigned char buf[32];
+  int fd = FeedBytes({});
+  EXPECT_EQ(get_response(fd, buf, sizeof(buf)), RS232_NO_REPLY);
+  close(fd);
+
+  // 구형 M 의 16바이트 응답을 20바이트로 기다리면 타임아웃이지만 읽은 내용은 남는다
+  std::vector<unsigned char> short_frame(16, 0x11);
+  short_frame[0] = STX;
+  fd = FeedBytes(short_frame);
+  std::memset(buf, 0, sizeof(buf));
+  EXPECT_EQ(get_response_fixed(fd, buf, sizeof(buf), 20), RS232_NO_REPLY);
+  EXPECT_EQ(buf[0], STX);
+  EXPECT_EQ(buf[15], 0x11);
+  close(fd);
 }

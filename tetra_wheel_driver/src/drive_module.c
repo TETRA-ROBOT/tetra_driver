@@ -43,7 +43,7 @@ int drvm_init(const char *device, int time_out)
 
 void drvm_deinit(int fd)
 {
-	if(fd >= 0) close(fd);
+	close_port(fd);
 }
 
 
@@ -515,33 +515,25 @@ int drvm_set_Charge_Off(int fd)
 
 static int s_velocity2_response = DRVM_RESP_INVALID;
 
-/* 버전 응답은 다른 명령과 달리 FLAG 없이 STX + ASCII + ETX + LRC 로 오므로 ETX 까지 읽고 LRC 를 직접 검증한다 */
+/* 버전 응답은 다른 명령과 달리 FLAG 없이 STX + ASCII + ETX + LRC 로 오므로 FLAG 를 보지 않고 읽어 LRC 를 직접 검증한다.
+ * 예전에는 STX 를 기다리는 반복을 따로 두어 잡음이 계속 들어오면 끝나지 않았다 (get_response_raw 는 프레임 기한이 있다) */
 int drvm_read_version(int fd, char *version)
 {
 	unsigned char packet_buf[32] = {STX, 'V', 'R', ETX};
-	unsigned char received = 0;
-	unsigned char lrc = 0;
-	int length = 0;
+	int length;
 
 	if(fd < 0) return -1;
 	packet_buf[4] = make_lrc(&packet_buf[1], 3);
 	if(send_packet(fd, packet_buf, 5) <= 0) return -2;
 
-	do {
-		if(read(fd, &received, 1) <= 0) return -3;
-	} while(received != STX);
-
 	memset(packet_buf, 0, sizeof(packet_buf));
-	while(length < (int)sizeof(packet_buf) - 1) {
-		if(read(fd, &packet_buf[length], 1) <= 0) return -3;
-		if(packet_buf[length] == ETX) break;
-		length++;
-	}
-	if(read(fd, &lrc, 1) <= 0) return -3;
-	if(lrc != make_lrc(packet_buf, length + 1)) return -4;
-	if(length != DRVM_VERSION_LENGTH) return -5;
+	length = get_response_raw(fd, packet_buf, sizeof(packet_buf));
+	if(length < 0) return -3;
+	/* STX, 글자, ETX, LRC */
+	if(packet_buf[length - 1] != make_lrc(&packet_buf[1], length - 2)) return -4;
+	if(length - 3 != DRVM_VERSION_LENGTH) return -5;
 
-	memcpy(version, packet_buf, DRVM_VERSION_LENGTH);
+	memcpy(version, &packet_buf[1], DRVM_VERSION_LENGTH);
 	version[DRVM_VERSION_LENGTH] = '\0';
 	return 0;
 }
@@ -649,8 +641,9 @@ int drvm_set_velocity2(int fd, int left, int right, double *x, double *y, double
 			parse_velocity2_pose(packet_buf, x, y, theta);
 			return 0;
 		}
-		// 보드를 새것으로 바꿨다면 20바이트 프레임의 앞 16바이트만 읽게 되어 계속 어긋난다
-		if(!is_legacy_velocity2_ack(packet_buf) && ++s_frame_mismatch_streak >= DRVM_FRAME_REVERT_STREAK)
+		// 보드를 새것으로 바꿨다면 20바이트 프레임의 앞 16바이트만 읽게 되어 계속 어긋난다.
+		// 응답이 아예 없는 주기(보드 꺼짐)는 세지 않는다: 꺼진 동안 20바이트로 돌아가면 다시 켜질 때 세 주기 동안 0.2초씩 기다린다
+		if(packet_buf[0] == STX && !is_legacy_velocity2_ack(packet_buf) && ++s_frame_mismatch_streak >= DRVM_FRAME_REVERT_STREAK)
 		{
 			s_frame_mismatch_streak = 0;
 			s_velocity2_frame_length = DRVM_VELOCITY2_FRAME;
@@ -717,6 +710,11 @@ int drvm_set_velocity2(int fd, int left, int right, double *x, double *y, double
 		// 구형 보드는 매 주기마다 이 응답을 주므로 여기서 printf 하면 로그가 넘친다. 경고는 노드에서 throttle 처리.
 		s_velocity2_response = DRVM_RESP_LEGACY_ACK;
 		return -2;
+	}
+	else if(ret == RS232_NO_REPLY && packet_buf[0] != STX)
+	{
+		// 아무 응답도 없다 (보드 꺼짐·분리). 호출한 쪽이 이번 주기의 나머지 읽기를 건너뛰도록 그대로 알린다
+		return RS232_NO_REPLY;
 	}
 	else
 	{

@@ -31,6 +31,10 @@ int open_port(const char *device)
 
 void close_port(int fd)
 {
+	if(fd < 0) return;
+	// 잠금(TIOCEXCL)을 풀고 닫는다. 같은 장치를 다른 fd 가 아직 열고 있으면(가상 보드의 pty 등) 잠금이 남아
+	// 재연결할 때 다시 열기가 EBUSY 로 실패하고, 그 뒤로는 포트가 없는 채로 남는다
+	ioctl(fd, TIOCNXCL);
 	close(fd);
 }
 
