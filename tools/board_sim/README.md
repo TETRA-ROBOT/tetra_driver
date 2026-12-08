@@ -9,6 +9,7 @@
 | `fake_power_board.py` | 가상 전원 보드. 배터리·데이터 읽기와 ASCII 명령에 응답, 무응답을 흉내 낼 수 있음 |
 | `test_wheel_driver.py` | 바퀴 드라이버 시나리오 17개 (아래) |
 | `test_wheel_driver_safety.py` | 바퀴 드라이버 안전 시나리오 36개: 범퍼 정지(앞·뒤, 풀린 뒤 유지, 실행 중 끄기), 비상정지 뒤 출발 막기, 조이스틱(십자키 순간 동작·중립이면 다른 명령을 덮지 않음·배율 버튼 한 번), pose_reset·보드 재시작 뒤 twist 튐 없음과 재초기화, 재초기화 때 서보를 켜지 않는 조건 4가지, 주행 중 param_write·mode_change 거부, 응답 없는 보드·잡음에서도 루프 유지 |
+| `test_wheel_driver_dualsense.py` | DualSense 조이스틱(`joy_profile:=dualsense`) 시나리오 12개: L1 데드맨, 한 번도 뗀 적 없는 L1 은 믿지 않음, R1 터보가 `max_linear_velocity` 를 넘지 않음, L1 을 놓으면 정지, 주행 중 /joy 가 끊기면 `joy_timeout` 으로 정지(`cmd_vel_timeout` 0), 끊긴 뒤 눌린 채 남은 L1 으로는 움직이지 않음, 비상정지가 조이스틱보다 먼저 |
 | `test_wheel_driver_legacy_m.py` | 구형 M 구동보드 시나리오 10개: 16바이트 velocity2 응답에서 30Hz 유지, 명령이 끊기면 1초 안에 정지, 비상정지 버튼으로 서보 풀기·복귀, 비상정지를 구동보드 고장으로 알리지 않음 |
 | `test_power_driver.py` | 전원 드라이버 시나리오 16개 (아래) |
 | `test_raw_command.py` | 두 드라이버의 `~/raw_command` 시나리오 15개: 프로토콜 틀·응답 프레임, 폴링 중 연속 30·20회 보내도 폴링 응답과 섞이지 않음, 보낸 뒤 폴링 계속, 무응답·한도 초과 거부, 바퀴 주행 중 거부 |
@@ -24,6 +25,7 @@ export WS=$PWD               # 워크스페이스 루트 (install/ 이 있는 �
 export ROS_DOMAIN_ID=77      # 다른 로봇·노드와 섞이지 않게
 python3 -P <tetra_driver>/tools/board_sim/test_wheel_driver.py
 python3 -P <tetra_driver>/tools/board_sim/test_wheel_driver_safety.py
+python3 -P <tetra_driver>/tools/board_sim/test_wheel_driver_dualsense.py
 python3 -P <tetra_driver>/tools/board_sim/test_wheel_driver_legacy_m.py
 python3 -P <tetra_driver>/tools/board_sim/test_power_driver.py
 python3 -P <tetra_driver>/tools/board_sim/test_raw_command.py

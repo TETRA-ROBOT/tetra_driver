@@ -49,6 +49,7 @@ extern "C"
 #include <string>
 #include <algorithm>
 #include "motion_guard.hpp"
+#include "joystick_profiles.hpp"
 #include "odom_scale.hpp"
 
 using namespace std;
@@ -551,7 +552,7 @@ public:
 	// 비상정지 뒤 명령 잠금과 범퍼 정지 (motion_guard.hpp)
 	motion_guard::EmergencyHold emergency_hold_;
 	motion_guard::BumperGuard bumper_guard_;
-	motion_guard::JoystickMapper joystick_;
+	motion_guard::JoystickInput joystick_;
 	// 진행 방향 범퍼가 눌리면 그쪽 명령을 막는다. 구동 보드는 범퍼로 서보를 끄지 않는다 (tetra_util bumper_guard.cpp)
 	bool bumper_stop_ = true;
 	rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr safety_parameter_callback_;
@@ -563,11 +564,51 @@ public:
 		limits.max_linear = m_dMaxLinearVelocity;
 		limits.max_angular = m_dMaxAngularVelocity;
 		limits.deadman_button = static_cast<int>(this->declare_parameter("joy_deadman_button", -1));
-		joystick_ = motion_guard::JoystickMapper(limits);
+		const motion_guard::JoyProfile profile = DeclareJoyProfile();
+		motion_guard::DualSenseLimits dualsense;
+		// DualSense 속도: 스틱 끝까지 밀었을 때 값. 터보(R1)는 joy_turbo_scale 배(1~3). 모두 max_*_velocity 를 넘지 않는다
+		dualsense.linear_speed = this->declare_parameter("joy_linear_speed", dualsense.linear_speed);
+		dualsense.angular_speed = this->declare_parameter("joy_angular_speed", dualsense.angular_speed);
+		dualsense.turbo_scale = this->declare_parameter("joy_turbo_scale", dualsense.turbo_scale);
+		dualsense.max_linear = m_dMaxLinearVelocity;
+		dualsense.max_angular = m_dMaxAngularVelocity;
+		// 컨트롤러가 빠지면 joy 노드는 0 을 내지 않고 발행을 멈춘다. 이만큼 /joy 가 없으면 조이스틱 명령을 0 으로 둔다
+		const double joy_timeout = this->declare_parameter("joy_timeout", 0.5);
+		joystick_ = motion_guard::JoystickInput(profile, limits, dualsense, joy_timeout);
 		// 도킹 등에서 잠깐 끌 수 있게 실행 중에도 바꿀 수 있다 (ros2 param set /tetra_wheel_driver bumper_stop false)
 		safety_parameter_callback_ = this->add_post_set_parameters_callback(
 			std::bind(&TETRAWheelDriver::OnSafetyParametersSet, this, std::placeholders::_1));
-		RCLCPP_INFO(this->get_logger(), "범퍼 정지: %s, 조이스틱 데드맨 버튼: %d", bumper_stop_ ? "켬" : "끔", limits.deadman_button);
+		const std::string deadman = profile == motion_guard::JoyProfile::kDualSense ? "L1"
+			: (limits.deadman_button < 0 ? "끔" : std::to_string(limits.deadman_button));
+		RCLCPP_INFO(this->get_logger(), "범퍼 정지: %s, 조이스틱: %s (데드맨 %s, /joy 가 %.1f초 끊기면 정지)", bumper_stop_ ? "켬" : "끔",
+			motion_guard::JoyProfileName(profile), deadman.c_str(), joy_timeout);
+	}
+
+	// joy_profile: logitech(기본, joy_node·예전 배치) | dualsense(game_controller_node, L1 데드맨). 모르는 값이면 logitech
+	motion_guard::JoyProfile DeclareJoyProfile()
+	{
+		const std::string name = this->declare_parameter("joy_profile", std::string("logitech"));
+		motion_guard::JoyProfile profile = motion_guard::JoyProfile::kLogitech;
+		if(!motion_guard::ParseJoyProfile(name, profile))
+		{
+			RCLCPP_WARN(this->get_logger(), "joy_profile '%s' 을 모릅니다 (logitech | dualsense). logitech 으로 읽습니다", name.c_str());
+		}
+		return profile;
+	}
+
+	// 움직이던 조이스틱의 /joy 가 끊기면(컨트롤러 꺼짐·블루투스 끊김·joy 노드 종료) 바퀴 명령을 0 으로 둔다
+	void StopIfJoystickStale()
+	{
+		if(!joystick_.Expired(SteadySeconds())) return;
+		std::lock_guard<std::mutex> lock(mutex_);
+		linear = 0.0;
+		angular = 0.0;
+		RCLCPP_WARN(this->get_logger(), "조이스틱 입력(/joy)이 끊겨 정지합니다. DualSense 는 L1 을 뗐다 다시 눌러야 움직입니다");
+	}
+
+	static double SteadySeconds()
+	{
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
 	void OnSafetyParametersSet(const std::vector<rclcpp::Parameter> & parameters)
@@ -830,10 +871,10 @@ public:
 		}
 	}
 
-	// 조이스틱 (motion_guard::JoystickMapper). 움직일 때만 다른 명령을 덮고, 손을 떼면 0 을 한 번 보낸 뒤 손을 놓는다
+	// 조이스틱 (joystick_profiles.hpp: Logitech JoystickMapper | DualSense). 움직일 때만 다른 명령을 덮고, 손을 떼면 0 을 한 번 보낸 뒤 손을 놓는다
 	void joyCallback(const sensor_msgs::msg::Joy::SharedPtr joy)
 	{
-		const motion_guard::JoystickMapper::Result result = joystick_.Update(joy->axes, joy->buttons);
+		const motion_guard::JoystickMapper::Result result = joystick_.Update(joy->axes, joy->buttons, SteadySeconds());
 		if(result.enabled_changed)
 		{
 			RCLCPP_INFO(this->get_logger(), "조이스틱 주행을 %s", joystick_.Enabled() ? "켭니다" : "끕니다");
@@ -1386,6 +1427,7 @@ int main(int argc, char * argv[])
 		{
 			rclcpp::spin_some(node);
 			node->StopIfVelocityCommandStale();
+			node->StopIfJoystickStale();
 			node->UpdateControlCommand();
 			PublishBoardState(*node);
 

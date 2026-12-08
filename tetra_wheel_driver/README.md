@@ -48,7 +48,11 @@ RS232 포트 설정과 패킷 읽기·쓰기는 `tetra_serial` 패키지(`tetra_
 | `max_linear_velocity` | 2.0 | 선속도 상한 (m/s) |
 | `max_angular_velocity` | 2.0 | 각속도 상한 (rad/s). 조이스틱 배율도 이 값까지만 올라갑니다 |
 | `bumper_stop` | true | 진행 방향 범퍼가 눌리면 그쪽 명령을 막습니다 (아래 "안전 동작"). 실행 중에도 바꿀 수 있습니다 |
-| `joy_deadman_button` | -1 | 0 이상이면 조이스틱은 이 버튼을 누르고 있을 때만 움직입니다. -1 은 끔 (컨트롤러 버튼 배치가 정해져 있지 않아 기본은 끔) |
+| `joy_deadman_button` | -1 | 0 이상이면 조이스틱은 이 버튼을 누르고 있을 때만 움직입니다. -1 은 끔 (컨트롤러 버튼 배치가 정해져 있지 않아 기본은 끔)  (Logitech 프로파일만. DualSense 는 늘 L1) |
+| `joy_profile` | `logitech` | 조이스틱 종류. `logitech`(joy_node, 예전 배치) \| `dualsense`(PS5, game_controller_node, L1 데드맨). 브링업 인자 `joy_profile` 로 넘깁니다 |
+| `joy_linear_speed`, `joy_angular_speed` | 0.4, 0.8 | DualSense 스틱을 끝까지 밀었을 때 속도 (m/s, rad/s). `max_*_velocity` 로 잘립니다 |
+| `joy_turbo_scale` | 2.0 | DualSense R1(터보) 배율. 1~3 으로 자르고 결과도 `max_*_velocity` 를 넘지 않습니다 |
+| `joy_timeout` | 0.5 | 조이스틱으로 움직이던 중 이 시간(초) 동안 `/joy` 가 없으면 정지. 0 이하면 끔 (권하지 않음) |
 
 ## 안전 동작
 - **범퍼 정지** (`bumper_stop`, 기본 켬): 구동 보드는 범퍼로 서보를 끄지 않습니다. 드라이버가 `bumper_data` 의 앞(0x01)·뒤(0x08) 범퍼를 보고,
@@ -61,6 +65,11 @@ RS232 포트 설정과 패킷 읽기·쓰기는 `tetra_serial` 패키지(`tetra_
 - **조이스틱**: 버튼 9 로 켜고 8 로 끕니다. 십자키는 누르는 동안만 움직입니다 (예전에는 메시지마다 누적돼 손을 떼도 최대 2 m/s 로 계속 달렸습니다).
   배율 버튼(3·1 직진, 2·0 회전, 5 처음으로)은 누를 때 한 번만 세고 `max_*_velocity` 를 넘지 않습니다. 입력이 없으면 다른 명령(Nav2, 웹 조그)을 덮지 않고,
   움직이던 중이면 0 을 한 번 보낸 뒤 손을 놓습니다 (예전에는 켜 둔 동안 매 메시지 0 을 써 Nav2 를 막고 `cmd_vel_timeout` 도 막았습니다).
+- **DualSense 조이스틱** (`joy_profile:=dualsense`): L1 을 누르고 있는 동안만 왼쪽 스틱(앞뒤 = 직진, 좌우 = 회전)으로 움직이고, R1 을 같이 누르면 `joy_turbo_scale` 배.
+  L1 을 놓으면 0 을 한 번 보내고 다른 명령을 덮지 않습니다. 시작할 때와 `/joy` 가 `joy_timeout` 넘게 끊겼다 다시 올 때는 L1 이 떼어진 것을 한 번 본 뒤에야
+  움직입니다 (game_controller_node 가 다시 붙은 컨트롤러의 버튼 값을 지우지 않아 L1 이 눌린 채 남기 때문). 번호는 `src/joystick_profiles.hpp`.
+- **/joy 끊김**: joy 노드는 컨트롤러가 빠져도 0 을 보내지 않고 발행을 멈춥니다. 조이스틱으로 움직이던 중 `joy_timeout` 동안 `/joy` 가 없으면 바퀴 명령을 0 으로 둡니다
+  (두 프로파일 모두. `cmd_vel_timeout` 을 꺼도 동작).
 - **서보를 다시 켜는 조건**: 보드 초기화(시작·재연결·보드 재시작), 에러 리셋, 서보 스위치 ON, 파라미터 쓰기·모드 바꾸기 뒤에 드라이버가 서보를 켜는 것은
   모터 에러 정지, 비상정지로 푼 서보(`emg_releases_servo`), 전원 보드 끊김(`/power_status` -10), 서보 OFF 요청(`servo_on` 2, `servo_cmd` 0, 웹 비상정지),
   서보 스위치 OFF 가 모두 아닐 때뿐입니다. 서보 OFF 요청은 `servo_on` 1 / `servo_cmd` 1 로만 풀립니다.

@@ -71,6 +71,18 @@
     - 비상정지(버튼·모터 에러 '1') 동안 보낼 값 0, 풀린 뒤 받은 명령이 0 이 될 때까지 유지 (`EmergencyHold`).
     - 조이스틱(`JoystickMapper`): 버튼 배치는 예전 Logitech DirectInput 기준(9 켜기, 8 끄기, 축 1·2 스틱, 축 5·4 십자키). 십자키는 순간 동작, 배율 버튼은 누를 때 한 번,
       배율 상한은 `max_*_velocity`. 중립이면 다른 명령을 덮지 않고 움직이던 중이면 0 을 한 번. `joy_deadman_button`(기본 -1 끔).
+    - 조이스틱 종류 `joy_profile`(기본 `logitech` = 위 배치 그대로, 브링업 인자 `joy_profile`). `dualsense`(PS5)는 `src/joystick_profiles.hpp` `DualSenseMapper`,
+      테스트 `test/test_joystick_profiles.cpp`·`tools/board_sim/test_wheel_driver_dualsense.py`. 브링업이 이때 joy_node 대신 **game_controller_node** 를 띄운다:
+      joy_node(SDL Joystick)는 SDL 이 hidraw(HIDAPI)로 읽는지 evdev(hid-playstation)로 읽는지에 따라 번호가 바뀐다(L1 이 9 또는 4).
+      game_controller_node 는 SDL_GameController 순서로 고정이다(`/usr/include/SDL2/SDL_gamecontroller.h`, joy 3.3 `game_controller.cpp`):
+      버튼 0 ✕, 1 ○, 2 □, 3 △, 4 Create, 5 PS, 6 Options, 7 L3, 8 R3, **9 L1(데드맨)**, **10 R1(터보)**, 11~14 십자키 위·아래·왼·오, 15 마이크, 20 터치패드.
+      축 0 왼쪽 스틱 좌우(왼쪽 +, 회전), 1 앞뒤(앞 +, 직진), 2·3 오른쪽 스틱, 4·5 L2·R2(놓음 0 → 끝까지 -1). 노드가 축 부호를 뒤집어 위·왼쪽이 + 다.
+      L1 을 누르는 동안만 움직이고(후진 때 좌우를 뒤집지 않음), R1 은 `joy_turbo_scale`(1~3) 배, 스틱 끝 속도 `joy_linear_speed`·`joy_angular_speed`, 모두 `max_*_velocity` 로 자른다.
+      시작 때와 `/joy` 가 끊겼다 돌아온 뒤에는 L1 을 뗀 것을 한 번 봐야 믿는다 (game_controller_node 는 다시 붙은 컨트롤러의 버튼 값을 지우지 않는다).
+    - `/joy` 끊김(`joy_timeout`, 기본 0.5초, `JoystickInput::Expired`): joy_node·game_controller_node 는 컨트롤러가 빠지면 0 을 보내지 않고 발행을 멈춘다.
+      조이스틱이 움직이던 중 끊기면 명령을 0 으로 둔다 (`cmd_vel_timeout` 을 꺼도). 블루투스가 범위 밖으로 멀어지는 경우는 커널이 장치를 지울 때까지
+      (링크 감시 시간, 컨트롤러 기본값은 수 초~20초) joy 노드가 마지막 값을 autorepeat 로 계속 내므로 이 감시로는 못 잡는다 — 실기에서 확인할 것.
+      조이스틱 명령도 다른 명령과 같은 `linear`·`angular` 를 거쳐 비상정지 잠금·범퍼 정지를 받는다.
     - 드라이버가 스스로 서보를 켜는 곳(보드 초기화·재연결·보드 재시작, 에러 리셋, 서보 스위치 ON, 파라미터 쓰기·모드 변경 뒤)은 모두 `ServoBlockedReason()` 을 본다:
       모터 에러 정지, 비상정지로 푼 서보, 전원 보드 끊김(-10), 서보 OFF 요청(`servo_on` 2·`servo_cmd` 0·웹 비상정지, `servo_on` 1·`servo_cmd` 1 로만 풀림), 서보 스위치 OFF.
       운영자의 서보 ON 은 이것과 무관하게 따른다. 새로 서보를 켜는 코드를 넣으면 이 함수를 거칠 것.

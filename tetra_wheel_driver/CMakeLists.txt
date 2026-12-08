@@ -80,6 +80,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_odom_scale test/test_odom_scale.cpp)
   ament_add_gtest(test_motion_guard test/test_motion_guard.cpp)
+  ament_add_gtest(test_joystick_profiles test/test_joystick_profiles.cpp)
 endif()
 
 ament_package()

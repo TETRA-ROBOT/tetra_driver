@@ -116,7 +116,9 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 | `cmd_vel_timeout` | 0.5 | 이 시간(초) 동안 속도 명령이 없으면 정지. 0 이하면 끔 |
 | `max_linear_velocity`, `max_angular_velocity` | 2.0, 2.0 | 속도 상한 (m/s, rad/s). 조이스틱 배율 상한도 됨 |
 | `bumper_stop` | true | 진행 방향 범퍼가 눌리면 그쪽 명령을 0 으로 (반대 방향·제자리 회전은 됨). 풀린 뒤 0·반대 명령까지 유지. 실행 중 변경 가능 |
-| `joy_deadman_button` | -1 | 0 이상이면 그 버튼을 누르는 동안만 조이스틱으로 움직임. -1 = 끔 |
+| `joy_deadman_button` | -1 | 0 이상이면 그 버튼을 누르는 동안만 조이스틱으로 움직임. -1 = 끔 (Logitech 프로파일만) |
+| `joy_profile` | logitech | `logitech`(joy_node, 예전 배치) \| `dualsense`(game_controller_node, L1 데드맨·R1 터보). `joy_linear_speed` 0.4·`joy_angular_speed` 0.8·`joy_turbo_scale` 2.0(1~3) |
+| `joy_timeout` | 0.5 | 조이스틱으로 움직이던 중 `/joy` 가 이만큼 끊기면 정지. 0 이하면 끔 |
 | `use_raw_nav_cmd` | false | true 면 예전처럼 `cmd_vel_nav` 도 받음 (collision_monitor 를 우회하므로 권하지 않음) |
 | `emg_releases_servo` | false | 비상정지를 누르면 서보를 풀고, 풀리면 다시 켬. 서보 버튼이 없는 구형 M 용 |
 | `publish_odom_covariance` | false | `/odom` 에 공분산을 실음 (M 런치는 true, `ekf_m.yaml` 이 이 값에 맞춰져 있음) |
