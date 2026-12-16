@@ -76,7 +76,7 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 | 옵션 보드(리프트·컨베이어) 펌웨어 날짜·버전 | `ros2 service call /option_version_read_cmd interfaces/srv/PowerVersionRead "{}"` (옵션 보드가 없으면 `command_result: false`) |
 | 오도메트리 보정 배율 보기 | `ros2 param get /tetra_wheel_driver odom_linear_scale` |
 | 구형 구동 보드인지 확인 | `ros2 topic echo --once /drive_board_incompatible` |
-| 리프트 위치 보기 (MH, `lift_position_option`) | `ros2 topic echo /lift_status` |
+| 리프트 위치 보기 (MH·리프트 M, `lift_position_option`) | `ros2 topic echo /lift_status` |
 | 보드에 임의 바이트 보내기 | 아래 [보드 명령 테스트](#보드-명령-테스트-raw_command) |
 
 오도메트리 보정 배율은 웹 관제 관리자 화면 "바퀴 오도메트리 보정"(`tetra_util/tetra_odom_calibration`)이 재서 넣습니다.
@@ -159,7 +159,7 @@ Pan/Tilt HerkuleX 서보는 이 레포가 아니라 `tetra_dependency/herkulex_d
 | `conveyor_option` | false | 컨베이어 상태 발행 (예전 이름 `m_bConveyor_option`) |
 | `ultrasonic_option` | false | 초음파 켜기·발행 (예전 이름 `m_bUltrasonic_option`) |
 | `ultrasonic_max_range` | 0.5 | 초음파 최대 거리(m). 이 값 이상과 0 은 "감지 없음". 보드 파라미터 `p5_sonar_max_distance`(mm)와 맞춥니다 |
-| `lift_position_option` | false | 리프트 위치를 `/lift_status` 로 (MH 브링업 true). 읽기에 실패한 주기는 내지 않음 |
+| `lift_position_option` | false | 리프트 위치를 `/lift_status` 로 (MH·리프트 M 브링업 true). 읽기에 실패한 주기는 내지 않음 |
 
 </details>
 
