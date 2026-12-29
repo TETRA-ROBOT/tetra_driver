@@ -16,6 +16,35 @@ static int read_ascii_reply(int fd, unsigned char *data, size_t size)
 	return get_response_raw(fd, data, size) > 0 ? 0 : -1;
 }
 
+#define COMMAND_REPLY_FLAG_INDEX 1
+#define COMMAND_REPLY_MIN_LENGTH 4 /* STX FLAG ETX LRC */
+
+static void log_unexpected_reply(const char *command, const unsigned char *data, int length)
+{
+	int i;
+
+	printf("[PowerBoard] %s unexpected reply:", command);
+	for(i = 0; i < length; i++) printf(" %02X", data[i]);
+	printf("\n");
+}
+
+/* 값 없이 처리 결과(FLAG)만 오는 명령의 응답을 읽는다. 성공은 02 30 03 33 이다 (실기 M CN 2026-12-14).
+ * strict 이면 FLAG_OK 가 아니거나 LRC 가 틀린 응답을 실패(-1)로 돌려준다.
+ * 응답 모양을 실기로 확인하지 못한 명령은 strict = 0 으로 두어 예전처럼 성공으로 보되, 다른 응답이 오면 그대로 찍는다.
+ * 찍힌 것이 없음을 확인한 명령부터 strict 로 바꾼다 (예전 보드가 다르게 답하면 바퀴 전원·충전 같은 명령이 갑자기 실패가 된다) */
+static int read_command_reply(int fd, const char *command, int strict)
+{
+	unsigned char data[255] = {0};
+	int length = get_response_raw(fd, data, sizeof(data));
+
+	if(length <= 0) return -1;
+	if(length >= COMMAND_REPLY_MIN_LENGTH && data[COMMAND_REPLY_FLAG_INDEX] == FLAG_OK
+		&& data[length - 1] == make_lrc(&data[1], length - 2)) return 0;
+
+	log_unexpected_reply(command, data, length);
+	return strict ? -1 : 0;
+}
+
 DATA m_data;
 
 int power_init(const char *device, int time_out)
@@ -78,7 +107,7 @@ int power_set_light(int fd, int id, int brightness)
 	if(ret <= 0) return -2;
 	
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_light", 0);
 
 	return ret;
 }
@@ -118,7 +147,7 @@ int power_set_Single_OutputPort(int fd, int id, int value)
 	if(ret <= 0) return -2;
 	
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_Single_OutputPort", 0);
 
 	return ret;
 }
@@ -158,7 +187,7 @@ int power_set_Single_Enable(int fd, int id, int value)
 	if(ret <= 0) return -2;
 	
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_Single_Enable", 0);
 
 	return ret;
 }
@@ -189,7 +218,7 @@ int power_toggle_on(int fd, int id)
 	if(ret <= 0) return -2;
 	
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_toggle_on", 0);
 
 	return ret;
 }
@@ -256,7 +285,7 @@ int power_set_light_toggle(int fd, int de_index, int lightAcc1, int H_brightness
 	if(ret <= 0) return -2;
 	
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_light_toggle", 0);
 
 	return ret;
 }
@@ -444,7 +473,7 @@ int power_set_Ultrasonic(int fd, int mode)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_Ultrasonic", 0);
 	return ret;
 }
 
@@ -612,7 +641,7 @@ int power_flash_write(int fd)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_flash_write", 0);
 
 	return ret;
 }
@@ -652,7 +681,7 @@ int  power_parameter_write(int fd, int id, int data)
 	if(ret <= 0) return -2;
 	
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_parameter_write", 0);
 	if(ret) return -1;
 
 	packet_buf2[4] = make_lrc(&packet_buf2[1], 3);
@@ -662,7 +691,7 @@ int  power_parameter_write(int fd, int id, int data)
 
 	
 	memset(packet_buf2, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf2, sizeof(packet_buf2));
+	ret = read_command_reply(fd, "power_parameter_write", 0);
 	if(packet_buf2[1] == 0x30) ret = 0;
 	
 
@@ -706,7 +735,7 @@ int  conveyor_parameter_write(int fd, int id, int data)
 	if(ret <= 0) return -2;
 		
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "conveyor_parameter_write", 0);
 	
 	    
     if(ret) return -1;
@@ -717,7 +746,7 @@ int  conveyor_parameter_write(int fd, int id, int data)
 
 	
 	memset(packet_buf2, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf2, sizeof(packet_buf2));
+	ret = read_command_reply(fd, "conveyor_parameter_write", 0);
 	if(packet_buf2[1] == 0x30) ret = 0;
 
 	if(ret) return -1;
@@ -942,7 +971,7 @@ int power_charging_ready(int fd, int on)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_charging_ready", 0);
 	return ret;
 }
 
@@ -1034,7 +1063,7 @@ int power_set_OutputPort(int fd, int port0, int port1, int port2, int port3, int
 	if (ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char) * 255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_OutputPort", 0);
 
 	return ret;
 }
@@ -1056,7 +1085,7 @@ int power_set_Enable(int fd, int port0, int port1, int port2, int port3, int por
 	if (ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char) * 255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_set_Enable", 0);
 
 	return ret;
 }
@@ -1083,7 +1112,7 @@ int power_wheel_enable(int fd, int mode)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_wheel_enable", 0);
 	//printf("packet_buf[1]: %02x \n", packet_buf[1]);
 	return ret;
 }
@@ -1140,7 +1169,7 @@ int power_conveyor_movement(int fd, int mode)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "lift CN", 1);
 	return ret;
 }
 
@@ -1180,7 +1209,7 @@ int power_loadcell_callibration(int fd)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_loadcell_callibration", 0);
 
 	return ret;
 }
@@ -1230,7 +1259,7 @@ int power_conveyor_manual_movement(int fd, int on)
 	if(ret <= 0) return -2;
 
 	memset(packet_buf, 0, sizeof(unsigned char)*255);
-	ret = read_ascii_reply(fd, packet_buf, sizeof(packet_buf));
+	ret = read_command_reply(fd, "power_conveyor_manual_movement", 0);
 	return ret;
 }
 

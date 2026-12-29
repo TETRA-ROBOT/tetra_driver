@@ -6,7 +6,7 @@ import sys
 import time
 
 import rclpy
-from interfaces.srv import LedControl, PowerDataRead, PowerVersionRead
+from interfaces.srv import ConveyorAutoMovement, LedControl, PowerDataRead, PowerVersionRead
 from sensor_msgs.msg import PointCloud2, Range
 from std_msgs.msg import Int32
 
@@ -43,6 +43,7 @@ for sonar_name in ('DL', 'RL', 'RR', 'DR'):
                              lambda m, k=sonar_name: sonar_points.__setitem__(k, m.width), 10)
 data_cli = node.create_client(PowerDataRead, 'power_data_read_cmd')
 led_cli = node.create_client(LedControl, 'led_cmd')
+lift_cli = node.create_client(ConveyorAutoMovement, 'conveyor_auto_move_cmd')
 version_cli = node.create_client(PowerVersionRead, 'power_version_read_cmd')
 option_version_cli = node.create_client(PowerVersionRead, 'option_version_read_cmd')
 
@@ -76,6 +77,14 @@ check('data read reports success with board values', res.command_result and res.
 
 res = call(led_cli, LedControl.Request(id=1, led_brightness=50))
 check('ASCII command (LED) still reports success', res.command_result)
+
+# 리프트(CN)는 보드의 처리 결과(FLAG)까지 본다. 다른 명령은 실기 응답을 확인할 때까지 찍기만 한다
+check('lift command accepted by the board reports success', call(lift_cli, ConveyorAutoMovement.Request(start=0)).command_result)
+board.reply_flags = {'CN': 0x32, 'PL': 0x32}
+check('lift command refused by the board reports failure', not call(lift_cli, ConveyorAutoMovement.Request(start=0)).command_result)
+board.reply_flags = {command: 0x32 for _, command in board.log if command not in ('PQ', 'PD', 'VR', 'CN')}
+check('other refused command is still reported as before', call(led_cli, LedControl.Request(id=1, led_brightness=50)).command_result)
+board.reply_flags = {}
 
 # 옵션 보드가 있으면 VR 응답 뒤에 프레임이 하나 더 온다. 전원 보드 버전은 첫 프레임, 옵션 보드 버전은 두 번째 프레임
 res = call(version_cli, PowerVersionRead.Request())
@@ -118,6 +127,8 @@ check('readings resume after reconnect', len(battery) - mark_battery > 10, f'({l
 proc.send_signal(signal.SIGINT)
 proc.wait(timeout=10)
 log = open(node_log).read()
+check('refused lift reply is logged as received', '[PowerBoard] lift CN unexpected reply: 02 32 03 31' in log)
+check('other refused reply is logged too', '[PowerBoard] power_set_light unexpected reply: 02 32 03 31' in log)
 check('disconnect logged once, not every cycle', log.count('Power Board Disconnect') == 1 and log.count('data read Error') == 1,
       f"(disconnect x{log.count('Power Board Disconnect')}, read error x{log.count('data read Error')})")
 

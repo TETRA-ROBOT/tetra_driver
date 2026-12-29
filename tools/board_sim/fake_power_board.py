@@ -24,6 +24,8 @@ class FakePowerBoard:
         # VR: 전원 보드 버전 8글자, 옵션 보드(리프트·컨베이어)가 있으면 그 뒤에 프레임 하나 더 (실기 H: "42609190" 다음 "52605280")
         self.power_version = b'42609190'
         self.option_version = b'52605280'
+        # 명령별 처리 결과 FLAG (없으면 0x30 성공). 예: {'CN': 0x32} 는 리프트 명령을 거절하는 보드
+        self.reply_flags = {}
         self.log = []
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -59,5 +61,5 @@ class FakePowerBoard:
             elif cmd == 'PD':
                 self._binary(b''.join(w.to_bytes(2, 'big') for w in [252] + [0] * 11))
             else:
-                frame = bytes([STX, 0x30, ETX])
+                frame = bytes([STX, self.reply_flags.get(cmd, 0x30), ETX])
                 os.write(self.master, frame + bytes([lrc(frame[1:])]))

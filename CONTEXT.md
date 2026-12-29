@@ -56,6 +56,8 @@
     (`tetra_serial/renamed_parameter.hpp`). 새 코드와 런치 파일은 새 이름을 쓴다. `m_bSingle_TF_option` 은 외부 패키지 iahrs_driver 것이라 그대로다.
 13. **리프트와 컨베이어 명령**: 보드 CN(`conveyor_auto_move_cmd`)이 리프트, CC(`conveyor_manual_move_cmd`)가 컨베이어, LT(`turn_on_cmd`)는 LED 채널이다.
     서비스 이름의 "conveyor" 는 예전 이름을 따른 것이다.
+    쓰기 명령 응답은 `read_command_reply(fd, 이름, strict)` 로 읽는다. CN 만 strict(FLAG·LRC 가 틀리면 실패)이고, 나머지는 다른 응답을 찍기만 한다.
+    브링업 로그에 `unexpected reply` 가 없는 것을 실기에서 확인한 명령부터 strict 로 바꾼다. 보드는 CN 에 성공으로 답하고도 움직이지 않을 때가 있어 (실기 M 2026-12-14) 도착은 웹 API 가 위치로 확인한다.
     리프트 위치는 보드 ML 명령(0 = 가장 높음 ~ 764 = 가장 낮음)으로 읽는다. `lift_position_option`(기본 false, MH 브링업·리프트 보드를 단 M(`use_conveyor:=true`) 브링업 true)이면 10 Hz 로 `/lift_status`(Int32)에 낸다.
     읽기에 실패한 주기는 내지 않는다 (0 이 가장 높음이라 잘못 보인다). 웹 관제가 이 값으로 리프트 높이와 단계별 높이를 보인다.
 14. **바퀴 오도메트리 보정 배율**: 오도메트리(x, y, θ)는 구동보드가 계산한다. 드라이버는 매 주기 보드 이동량에 `odom_linear_scale`·`odom_angular_scale`
